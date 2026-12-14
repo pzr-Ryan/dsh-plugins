@@ -17,6 +17,7 @@ minimize / maximize / close 三连按钮（`titleBarOverlay`），渲染层既�
 | 插件 | 作用 |
 | --- | --- |
 | [`dsh-always-on-top`](./dsh-always-on-top) | 窗口右上角新增"置顶"按钮，一键让工作界面保持在桌面最顶层 |
+| [`dsh-screen-ask`](./dsh-screen-ask) | 桌面框选/全屏识屏，本地 OCR + 图像分析，DeepSeek 官网 / Harness 联网搜索解答；罗小黑待机悬浮球 |
 
 ### dsh-always-on-top
 
@@ -99,6 +100,12 @@ $ curl -X POST "http://127.0.0.1:<dsh-port>/dsh-always-on-top/set?on=0"
 | `topmost` | 操作后窗口是否处于置顶状态 |
 | `hwnd` / `pid` | 被操作的窗口句柄与进程号 |
 | `reason` | 失败原因（如 `unsupported-platform`、`window-not-found`、`win32-error-5`） |
+
+### dsh-screen-ask
+
+桌面识屏搜索插件：框选或全屏截取桌面区域，本地 OCR 提取文字；无有效文字或文字过少时自动改用图像分析。默认走 DeepSeek 官网搜索并附来源回答，也可切换 DeepSeek Harness 渠道；支持单次搜索费用上限、预算预检、结果卡与来源展示。浮窗空闲后会缩成星月夜悬浮球（罗小黑正面抱住悬浮球，可按设置间隔眨眼或打哈欠），点击恢复状态栏；后台可配置各渠道 API 地址、模型、单价、待机触发时长与待机动画间隔。
+
+详见 [`dsh-screen-ask/README.md`](./dsh-screen-ask/README.md)。
 
 ## 目录结构
 

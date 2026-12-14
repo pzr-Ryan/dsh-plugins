@@ -1,0 +1,23 @@
+'use strict';
+const { contextBridge, ipcRenderer } = require('electron');
+
+function subscribe(channel, callback) {
+  if (typeof callback !== 'function') return () => {};
+  const listener = (_event, payload) => { try { callback(payload); } catch { /* renderer 异常不影响主进程 */ } };
+  ipcRenderer.on(channel, listener);
+  return () => { try { ipcRenderer.removeListener(channel, listener); } catch { /* ignore */ } };
+}
+
+contextBridge.exposeInMainWorld('screenAsk', {
+  onHostMessage: (callback) => subscribe('host:message', callback),
+  onSelectionEvent: (callback) => subscribe('selection:event', callback),
+  sendToHost: (message) => ipcRenderer.send('bridge:to-host', message),
+  select: (mode) => ipcRenderer.invoke('app:select', mode),
+  resize: (height) => ipcRenderer.send('app:resize', height),
+  setWindowMode: (idle) => ipcRenderer.send('app:set-window-mode', idle === true),
+  copyText: (text) => ipcRenderer.invoke('app:copy', text),
+  openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
+  overlayReady: () => ipcRenderer.invoke('overlay:data'),
+  overlayConfirm: (rect) => ipcRenderer.send('overlay:confirm', rect),
+  overlayCancel: () => ipcRenderer.send('overlay:cancel'),
+});

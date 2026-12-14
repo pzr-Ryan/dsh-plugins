@@ -1,0 +1,740 @@
+'use strict';
+/**
+ * dsh-screen-ask 桌面助手（独立 Electron 进程）。
+ * - 透明置顶猫形浮窗（UI 在 renderer）
+ * - 框选/全屏截图（desktopCapturer），本地 Windows.Media.Ocr 识别
+ * - 与 DSH 宿主通信：stdout 输出协议 JSON；宿主经 127.0.0.1 随机端口带令牌回调（Electron 在 Windows 上读不到 piped stdin）
+ */
+const {
+  app, BrowserWindow, ipcMain, screen, desktopCapturer, clipboard, shell, globalShortcut, nativeImage,
+} = require('electron');
+const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const crypto = require('node:crypto');
+const http = require('node:http');
+const { execFile } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
+const { assessOcrText, prepareVisionImage } = require('./vision.cjs');
+
+const BUBBLE_WIDTH = 512;
+const BUBBLE_HEIGHT = 72;
+const BUBBLE_MAX_HEIGHT = 760;
+// 待机状态：窗口缩为装得下圆形星空泡泡 + 趴在上面的罗小黑。
+const IDLE_WIDTH = 208;
+const IDLE_HEIGHT = 220;
+const OCR_LANGUAGE = 'zh-Hans-CN';
+const OCR_TIMEOUT_MS = 30000;
+
+function log(...args) {
+  try { process.stderr.write('[screen-ask helper ' + new Date().toISOString().slice(11, 23) + '] ' + args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ') + '\n'); } catch { /* ignore */ }
+}
+
+class HelperError extends Error {
+  constructor(code, message) { super(message); this.name = 'HelperError'; this.code = code; }
+}
+function normalizeError(error) {
+  if (error instanceof HelperError) return error;
+  if (error && error.code && typeof error.message === 'string') return new HelperError(String(error.code), error.message);
+  return new HelperError('HELPER_ERROR', error && error.message ? String(error.message) : '助手内部错误');
+}
+function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  // 已有实例在运行：直接退出，避免双浮窗/双快捷键。
+  log('已有助手实例在运行，本次启动退出');
+  app.exit(0);
+}
+
+app.setName('dsh-screen-ask-helper');
+if (process.platform === 'win32') app.setAppUserModelId('com.dsh.screenask.helper');
+log('helper 启动', 'pid=' + process.pid, 'electron=' + process.versions.electron, 'lock=' + gotSingleInstanceLock);
+
+// ------------------------------ 宿主协议 ------------------------------
+let lastState = null;
+let lastStateMessage = null;
+let lastMode = 'frame';
+// 最近一次选取保留的压缩截图（仅内存，不落盘）；ask 带 image:true 时由主进程附上。
+let pendingImage = null;
+let registeredHotkey = null;
+let registeredHotkeyOk = false;
+let lastRollbackTarget = null;
+
+function sendToHost(message) {
+  try {
+    if (process.stdout.writable) process.stdout.write(JSON.stringify(message) + '\n');
+  } catch { /* 宿主已退出 */ }
+}
+
+function relayToRenderer(channel, payload) {
+  if (bubble && !bubble.isDestroyed()) {
+    try { bubble.webContents.send(channel, payload); } catch { /* ignore */ }
+  }
+}
+
+function queueOrRelay(message) {
+  if (!bubble || bubble.isDestroyed()) return;
+  if (bubble.webContents.isLoading()) return; // 加载完成后重发 lastStateMessage
+  relayToRenderer('host:message', message);
+}
+
+// 宿主经本地 HTTP 回调投递消息：Windows 上 Electron 主进程读不到 piped stdin（与 dsh-pet 同因）。
+let hostCallbackUrl = '';
+let hostCallbackToken = '';
+let lastHostContact = 0;
+const HOST_SILENCE_MS = 60000;
+
+function onHostObject(message) {
+  if (!message || typeof message !== 'object') return;
+  lastHostContact = Date.now();
+  if (message.type === 'ping') return;
+  if (message.type === 'shutdown') { app.quit(); return; }
+  onHostMessage(message);
+}
+
+function onHostMessage(message) {
+  if (message.type === 'state') {
+    lastState = message.state || null;
+    lastStateMessage = message;
+    if (lastState && typeof lastState.mode === 'string') lastMode = lastState.mode;
+    if (lastState && typeof lastState.hotkey === 'string') applyHotkey(lastState.hotkey);
+  }
+  queueOrRelay(message);
+}
+
+function startHostCallbackServer() {
+  const token = crypto.randomBytes(16).toString('hex');
+  const server = http.createServer((req, res) => {
+    if (req.method !== 'POST' || !req.url || !req.url.startsWith('/message')) {
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('not found');
+      return;
+    }
+    if (req.headers['x-screen-ask-token'] !== token) {
+      res.writeHead(403, { 'content-type': 'text/plain' });
+      res.end('forbidden');
+      return;
+    }
+    let raw = '';
+    let tooLarge = false;
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 512 * 1024) { tooLarge = true; raw = ''; req.destroy(); }
+    });
+    req.on('end', () => {
+      if (tooLarge) return;
+      try {
+        onHostObject(JSON.parse(raw));
+        res.writeHead(204);
+        res.end();
+      } catch {
+        try { res.writeHead(400, { 'content-type': 'text/plain' }); res.end('bad json'); } catch { /* ignore */ }
+      }
+    });
+    req.on('error', () => { try { res.end(); } catch { /* ignore */ } });
+  });
+  server.on('error', (error) => { log('宿主回调服务器错误', error && error.message ? error.message : String(error)); });
+  server.listen(0, '127.0.0.1', () => {
+    const address = server.address();
+    const port = address && typeof address === 'object' ? address.port : 0;
+    hostCallbackUrl = 'http://127.0.0.1:' + port + '/message';
+    hostCallbackToken = token;
+    lastHostContact = Date.now();
+    log('宿主回调服务器就绪', hostCallbackUrl);
+    sendToHost({ type: 'host-ready', url: hostCallbackUrl, token });
+  });
+  const watchdog = setInterval(() => {
+    if (lastHostContact > 0 && Date.now() - lastHostContact > HOST_SILENCE_MS) {
+      log('宿主静默超时，助手退出');
+      clearInterval(watchdog);
+      app.quit();
+    }
+  }, 15000);
+  watchdog.unref?.();
+  app.on('will-quit', () => { try { clearInterval(watchdog); server.close(); } catch { /* ignore */ } });
+}
+
+startHostCallbackServer();
+
+// ------------------------------ 浮窗 ------------------------------
+let bubble = null;
+let bubbleBottom = null;
+let windowMode = 'expanded'; // 'expanded' | 'idle'
+
+function positionBubble(display, width = BUBBLE_WIDTH, height = BUBBLE_HEIGHT) {
+  const area = (display || screen.getPrimaryDisplay()).workArea;
+  // 调试/测试时可通过环境变量把浮窗移离右下角，避免与正在运行的插件窗口重叠。
+  const offsetX = Number(process.env.DSH_SCREEN_ASK_TEST_OFFSET_X || 0) || 0;
+  const offsetY = Number(process.env.DSH_SCREEN_ASK_TEST_OFFSET_Y || 0) || 0;
+  const x = Math.round(area.x + area.width - width - 16) - offsetX;
+  const y = Math.round(area.y + area.height - height - 16) - offsetY;
+  bubbleBottom = y + height;
+  return { x, y };
+}
+
+function createBubble() {
+  const display = screen.getPrimaryDisplay();
+  const { x, y } = positionBubble(display);
+  bubble = new BrowserWindow({
+    width: BUBBLE_WIDTH,
+    height: BUBBLE_HEIGHT,
+    x, y,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: true,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    skipTaskbar: true,
+    hasShadow: false,
+    focusable: true,
+    show: false,
+    title: '识屏搜索',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+  try { bubble.setAlwaysOnTop(true, 'screen-saver'); } catch { /* ignore */ }
+  try { bubble.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* ignore */ }
+  bubble.once('ready-to-show', () => {
+    log('浮窗 ready-to-show');
+    if (bubble && !bubble.isDestroyed()) {
+      bubble.show();
+      bubble.moveTop();
+      sendToHost({ type: 'get-state' });
+      setTimeout(async () => {
+        try {
+          if (!bubble || bubble.isDestroyed()) return;
+          log('浮窗可见性', bubble.isVisible(), JSON.stringify(bubble.getBounds()));
+          if (process.env.DSH_SCREEN_ASK_DEBUG_CAPTURE) {
+            const shot = await bubble.webContents.capturePage();
+            await fsp.writeFile(process.env.DSH_SCREEN_ASK_DEBUG_CAPTURE, shot.toPNG());
+            log('已写调试截图', process.env.DSH_SCREEN_ASK_DEBUG_CAPTURE);
+          }
+        } catch (error) { log('调试截图失败', error && error.message ? error.message : String(error)); }
+      }, 1500);
+    }
+  });
+  bubble.webContents.on('did-finish-load', () => {
+    log('浮窗 did-finish-load');
+    if (lastStateMessage) relayToRenderer('host:message', lastStateMessage);
+  });
+  bubble.webContents.on('did-fail-load', (_e, code, desc, url) => { log('浮窗加载失败', code, desc, url); });
+  bubble.webContents.on('render-process-gone', (_e, details) => { log('浮窗渲染进程退出', details && details.reason); });
+  bubble.webContents.on('console-message', (event, ...rest) => {
+    const level = event && typeof event === 'object' && 'level' in event ? event.level : rest[0];
+    const message = event && typeof event === 'object' && 'message' in event ? event.message : rest[1];
+    log('浮窗 console', String(level), String(message).slice(0, 300));
+  });
+  bubble.on('closed', () => { bubble = null; });
+  bubble.on('moved', () => {
+    if (!bubble || bubble.isDestroyed()) return;
+    const b = bubble.getBounds();
+    bubbleBottom = b.y + b.height;
+  });
+  log('创建浮窗窗口', JSON.stringify({ x, y, width: BUBBLE_WIDTH, height: BUBBLE_HEIGHT }));
+  bubble.loadURL(pathToFileURL(path.join(__dirname, 'index.html')).href).then(() => {
+    log('浮窗 loadFile 完成');
+  }).catch((error) => {
+    log('浮窗 loadFile 失败', error && error.message ? error.message : String(error));
+  });
+}
+
+function showBubble() {
+  if (!bubble || bubble.isDestroyed()) { createBubble(); return; }
+  try { bubble.showInactive(); } catch { /* ignore */ }
+}
+
+function resizeBubble(height) {
+  if (!bubble || bubble.isDestroyed()) return;
+  if (windowMode === 'idle') return;
+  const h = Math.max(BUBBLE_HEIGHT, Math.min(BUBBLE_MAX_HEIGHT, Math.round(Number(height) || BUBBLE_HEIGHT)));
+  const b = bubble.getBounds();
+  const right = b.x + b.width;
+  const bottom = bubbleBottom != null ? bubbleBottom : b.y + b.height;
+  applyBubbleBounds(BUBBLE_WIDTH, h, right, bottom);
+}
+
+function applyBubbleBounds(width, height, right, bottom) {
+  if (!bubble || bubble.isDestroyed()) return;
+  const w = Math.max(1, Math.round(width));
+  const h = Math.max(1, Math.round(height));
+  const b = bubble.getBounds();
+  const display = screen.getDisplayMatching(b);
+  const area = display.workArea;
+  let x = right - w;
+  let y = bottom - h;
+  if (x < area.x) x = area.x;
+  if (x + w > area.x + area.width) x = Math.max(area.x, area.x + area.width - w);
+  if (y < area.y) y = area.y;
+  if (y + h > area.y + area.height) y = Math.max(area.y, area.y + area.height - h);
+  try {
+    bubble.setBounds({ x: Math.round(x), y: Math.round(y), width: w, height: h });
+  } catch { /* ignore */ }
+  bubbleBottom = Math.round(y) + h;
+}
+
+/** 切入/切出待机：切换窗口宽高但保持右下锚点，渲染层负责内容过渡动画。 */
+function setBubbleWindowMode(idle) {
+  if (!bubble || bubble.isDestroyed()) return;
+  const mode = idle === true ? 'idle' : 'expanded';
+  windowMode = mode;
+  const b = bubble.getBounds();
+  const right = b.x + b.width;
+  const bottom = bubbleBottom != null ? bubbleBottom : b.y + b.height;
+  if (mode === 'idle') {
+    applyBubbleBounds(IDLE_WIDTH, IDLE_HEIGHT, right, bottom);
+  } else {
+    // 唤醒过渡期间保留足够高度显示正在淡出的待机画面，动画结束后渲染层会再按内容高度收缩。
+    const h = Math.max(BUBBLE_HEIGHT, Math.min(BUBBLE_MAX_HEIGHT, b.height));
+    applyBubbleBounds(BUBBLE_WIDTH, h, right, bottom);
+  }
+}
+
+// ------------------------------ 全局快捷键 ------------------------------
+function onHotkeyTriggered() {
+  if (selecting) return;
+  startSelection(lastMode);
+}
+
+function registerAccelerator(accel, handler) {
+  try { return globalShortcut.register(accel, handler); } catch { return false; }
+}
+
+function applyHotkey(hotkey) {
+  const accel = String(hotkey || '').trim();
+  if (accel === '') return;
+  if (registeredHotkeyOk && accel === registeredHotkey) return;
+  if (registeredHotkeyOk && accel === lastRollbackTarget) { lastRollbackTarget = null; }
+  const prev = registeredHotkeyOk ? registeredHotkey : null;
+  if (registeredHotkey) {
+    try { globalShortcut.unregister(registeredHotkey); } catch { /* ignore */ }
+  }
+  if (registerAccelerator(accel, onHotkeyTriggered)) {
+    registeredHotkey = accel;
+    registeredHotkeyOk = true;
+    lastRollbackTarget = null;
+    return;
+  }
+  // 注册失败：回滚到上一个可用快捷键，并请求宿主把状态改回去。
+  registeredHotkey = null;
+  registeredHotkeyOk = false;
+  if (prev) {
+    if (registerAccelerator(prev, onHotkeyTriggered)) {
+      registeredHotkey = prev;
+      registeredHotkeyOk = true;
+      if (lastRollbackTarget !== accel) {
+        lastRollbackTarget = accel;
+        sendToHost({ type: 'save-hotkey', hotkey: prev });
+      }
+    }
+  }
+  relayToRenderer('host:message', {
+    type: 'toast', kind: 'error',
+    message: '快捷键 ' + accel + ' 注册失败（可能被其他程序占用），' + (prev ? '已恢复为 ' + prev : '请更换快捷键') + '。',
+  });
+}
+
+// ------------------------------ 截图与选区 ------------------------------
+let selecting = false;
+let pendingOverlay = null;
+let overlayWindow = null;
+let overlayResolve = null;
+
+async function captureDisplay(display) {
+  const scale = display.scaleFactor || 1;
+  const size = {
+    width: Math.max(1, Math.min(4096, Math.round(display.bounds.width * scale))),
+    height: Math.max(1, Math.min(4096, Math.round(display.bounds.height * scale))),
+  };
+  let sources;
+  try {
+    sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: size });
+  } catch (error) {
+    throw new HelperError('CAPTURE_FAILED', '无法截取屏幕：' + (error && error.message ? error.message : '未知错误'));
+  }
+  const source = sources.find((item) => String(item.display_id) === String(display.id)) || sources[0];
+  if (!source || !source.thumbnail || source.thumbnail.isEmpty()) {
+    throw new HelperError('CAPTURE_FAILED', '无法截取屏幕（独占全屏或受保护画面可能显示为黑色）。');
+  }
+  const image = source.thumbnail;
+  const actual = image.getSize();
+  if (!actual.width || !actual.height) throw new HelperError('CAPTURE_FAILED', '截取到的屏幕图像为空。');
+  return { image, dataUrl: image.toDataURL(), width: actual.width, height: actual.height };
+}
+
+function openOverlay(display, dataUrl) {
+  return new Promise((resolve) => {
+    const bounds = display.bounds;
+    pendingOverlay = { dataUrl, bounds };
+    overlayResolve = resolve;
+    const win = new BrowserWindow({
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+      frame: false,
+      transparent: false,
+      backgroundColor: '#0b0c0e',
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      hasShadow: false,
+      focusable: true,
+      show: false,
+      title: '框选区域',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+    overlayWindow = win;
+    try { win.setAlwaysOnTop(true, 'screen-saver'); } catch { /* ignore */ }
+    try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* ignore */ }
+    win.once('ready-to-show', () => {
+      if (win.isDestroyed()) return;
+      win.setBounds(bounds);
+      win.show();
+      win.focus();
+    });
+    win.on('closed', () => {
+      if (overlayWindow === win) overlayWindow = null;
+      pendingOverlay = null;
+      const resolveFn = overlayResolve;
+      overlayResolve = null;
+      if (resolveFn) resolveFn(null);
+    });
+    win.loadURL(pathToFileURL(path.join(__dirname, 'overlay.html')).href);
+  });
+}
+
+function closeOverlay() {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    try { overlayWindow.close(); } catch { /* ignore */ }
+  }
+  overlayWindow = null;
+  pendingOverlay = null;
+}
+
+async function startSelection(mode) {
+  const targetMode = mode === 'fullscreen' ? 'fullscreen' : 'frame';
+  if (selecting) return { ok: false, busy: true };
+  selecting = true;
+  pendingImage = null;
+  if (bubble && !bubble.isDestroyed()) bubble.hide();
+  try {
+    await sleep(180); // 等浮窗从合成画面消失
+    const display = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const shot = await captureDisplay(display);
+    let rect;
+    if (targetMode === 'fullscreen') {
+      rect = { x: 0, y: 0, width: shot.width, height: shot.height };
+    } else {
+      const selection = await openOverlay(display, shot.dataUrl);
+      closeOverlay();
+      if (!selection) {
+        showBubble();
+        relayToRenderer('selection:event', { type: 'selection:cancel' });
+        return { ok: false, canceled: true };
+      }
+      const sx = shot.width / display.bounds.width;
+      const sy = shot.height / display.bounds.height;
+      let x = Math.round(selection.x * sx);
+      let y = Math.round(selection.y * sy);
+      let w = Math.round(selection.width * sx);
+      let h = Math.round(selection.height * sy);
+      x = Math.max(0, Math.min(shot.width - 1, x));
+      y = Math.max(0, Math.min(shot.height - 1, y));
+      w = Math.max(1, Math.min(shot.width - x, w));
+      h = Math.max(1, Math.min(shot.height - y, h));
+      rect = { x, y, width: w, height: h };
+    }
+    let cropped;
+    try { cropped = shot.image.crop(rect); } catch { throw new HelperError('CAPTURE_FAILED', '框选区域无效，请重新选取。'); }
+    if (cropped.isEmpty()) throw new HelperError('CAPTURE_FAILED', '框选区域无法读取，请重新选取。');
+    pendingImage = null;
+    let text = '';
+    let ocrCode = '';
+    try {
+      const recognized = await recognizeImage(cropped);
+      text = recognized;
+    } catch (error) {
+      const err = normalizeError(error);
+      if (err.code === 'CAPTURE_FAILED') throw err;
+      // OCR 不可用/失败也视为“未识别到有效文字”，改由图像分析继续。
+      ocrCode = err.code;
+    }
+    const assessment = assessOcrText(text);
+    if (text !== '' && assessment.preferImage) ocrCode = 'OCR_NO_TEXT';
+    // 无论文字多少都准备一份压缩截图，供用户选择“图像”方向或自动切换图像搜索时使用。
+    let image = null;
+    let prepareError = null;
+    try {
+      image = prepareVisionImage(cropped);
+    } catch (error) {
+      prepareError = error;
+    }
+    if (image) {
+      pendingImage = { mimeType: image.mimeType, data: image.data };
+    } else if (text === '') {
+      throw new HelperError('IMAGE_PREPARE_FAILED', '未识别到有效文字，且截图无法用于图像分析：' + (prepareError && prepareError.message ? prepareError.message : '未知错误'));
+    }
+    if (assessment.preferImage || !image) {
+      log('文字量少或无有效文字，准备改用图像搜索',
+        'preferImage=' + assessment.preferImage, 'reason=' + assessment.reason,
+        'chars=' + assessment.significantChars, 'signals=' + assessment.signals.join(','),
+        'code=' + (ocrCode || 'NONE'), 'hasImage=' + Boolean(image),
+        'bytes=' + (image ? image.bytes : 0));
+    }
+    showBubble();
+    relayToRenderer('selection:event', {
+      type: 'selection:result', text, mode: targetMode,
+      preferImage: Boolean(assessment.preferImage && image),
+      hasImage: Boolean(image),
+      imageOnly: Boolean(assessment.preferImage && image),
+      ocrFailed: Boolean(ocrCode), ocrMeaningful: assessment.meaningful, lowText: assessment.lowText,
+    });
+    return { ok: true, chars: Array.from(text).length, preferImage: Boolean(assessment.preferImage && image), hasImage: Boolean(image) };
+  } catch (error) {
+    const err = normalizeError(error);
+    showBubble();
+    relayToRenderer('selection:event', { type: 'selection:error', code: err.code, message: err.message });
+    return { ok: false, code: err.code };
+  } finally {
+    selecting = false;
+    closeOverlay();
+    showBubble();
+  }
+}
+
+// Windows OCR 会在汉字之间插入空格；清理后便于显示与组成搜索问句。
+function cleanOcrLine(raw) {
+  let s = String(raw || '')
+    .replace(/[\u00a0\u3000]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return '';
+  s = s.replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1');
+  s = s.replace(/([\u3400-\u9fff])\s+(?=[，。！？；：、（）【】《》「」『』“”‘’…—])/g, '$1');
+  s = s.replace(/([，。！？；：、（）【】《》「」『』“”‘’…—])\s+(?=[\u3400-\u9fff])/g, '$1');
+  return s;
+}
+
+// ------------------------------ 本地 OCR ------------------------------
+function powershellPath() {
+  const root = process.env.SystemRoot || 'C:\\Windows';
+  const candidate = path.join(root, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return fs.existsSync(candidate) ? candidate : 'powershell.exe';
+}
+
+function runOcrFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const script = path.join(__dirname, 'ocr.ps1');
+    const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-Path', filePath, '-Language', OCR_LANGUAGE];
+    execFile(powershellPath(), args, { windowsHide: true, timeout: OCR_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (error, stdout, stderr) => {
+      if (error) {
+        const msg = error.killed ? '本地 OCR 超时。' : ('本地 OCR 执行失败：' + String(error.message || stderr || '').slice(0, 160));
+        reject(new HelperError('OCR_FAILED', msg));
+        return;
+      }
+      let parsed = null;
+      try {
+        const text = String(stdout || '').replace(/^\uFEFF/, '').trim();
+        const start = text.indexOf('{');
+        const end = text.lastIndexOf('}');
+        if (start >= 0 && end > start) parsed = JSON.parse(text.slice(start, end + 1));
+      } catch { parsed = null; }
+      if (!parsed || typeof parsed !== 'object') {
+        reject(new HelperError('OCR_FAILED', '本地 OCR 返回了无法解析的结果。'));
+        return;
+      }
+      if (parsed.ok !== true) {
+        const code = parsed.code || 'OCR_FAILED';
+        if (code === 'LANGUAGE_UNAVAILABLE') {
+          reject(new HelperError('OCR_LANGUAGE_UNAVAILABLE', '系统缺少中文 OCR 语言包（zh-Hans-CN）：' + (parsed.message || '')));
+        } else {
+          reject(new HelperError('OCR_FAILED', '本地 OCR 失败：' + (parsed.message || '未知错误')));
+        }
+        return;
+      }
+      const lines = Array.isArray(parsed.lines) ? parsed.lines.map((l) => String(l)) : [];
+      resolve({ lines });
+    });
+  });
+}
+
+async function recognizeImage(image) {
+  let img = image;
+  let { width, height } = img.getSize();
+  if (!width || !height) throw new HelperError('CAPTURE_FAILED', '图像为空，无法识别。');
+  // 小区域放大以提升小字号识别率；限制总尺寸避免超出 OCR 引擎上限。
+  const maxSide = Math.max(width, height);
+  let factor = 1;
+  if (maxSide < 380) factor = 2.5;
+  else if (maxSide < 900) factor = 1.8;
+  if (height < 70 && width >= 70) factor = Math.max(factor, 2.2);
+  factor = Math.min(factor, 2400 / width, 2400 / height);
+  if (factor > 1.05) {
+    const nw = Math.max(1, Math.round(width * factor));
+    const nh = Math.max(1, Math.round(height * factor));
+    try {
+      img = img.resize({ width: nw, height: nh, quality: 'good' });
+      width = nw; height = nh;
+    } catch { /* 放缩失败则按原图识别 */ }
+  }
+  const MAX_W = 2200;
+  const MAX_H = 1800;
+  const OVERLAP = 80;
+  const tiles = [];
+  if (width <= MAX_W && height <= MAX_H) {
+    tiles.push({ x: 0, y: 0, width, height });
+  } else {
+    const xs = [];
+    const stepX = MAX_W - OVERLAP;
+    for (let x = 0; x < width; x += stepX) {
+      const tw = Math.min(MAX_W, width - x);
+      xs.push({ x, tw });
+      if (x + tw >= width) break;
+    }
+    const ys = [];
+    const stepY = MAX_H - OVERLAP;
+    for (let y = 0; y < height; y += stepY) {
+      const th = Math.min(MAX_H, height - y);
+      ys.push({ y, th });
+      if (y + th >= height) break;
+    }
+    for (const yy of ys) for (const xx of xs) tiles.push({ x: xx.x, y: yy.y, width: xx.tw, height: yy.th });
+  }
+  const lines = [];
+  const recent = [];
+  let any = false;
+  for (const tile of tiles) {
+    let tileImage;
+    try {
+      tileImage = tiles.length === 1 ? img : img.crop({ x: tile.x, y: tile.y, width: tile.width, height: tile.height });
+    } catch { continue; }
+    if (!tileImage || tileImage.isEmpty()) continue;
+    const tmp = path.join(os.tmpdir(), 'dsh-screen-ask-' + process.pid + '-' + crypto.randomBytes(8).toString('hex') + '.png');
+    try {
+      await fsp.writeFile(tmp, tileImage.toPNG());
+      const result = await runOcrFile(tmp);
+      if (result.lines.length > 0) any = true;
+      for (const raw of result.lines) {
+        const line = cleanOcrLine(raw);
+        if (!line) continue;
+        if (recent.includes(line)) continue;
+        lines.push(line);
+        recent.push(line);
+        if (recent.length > 10) recent.shift();
+      }
+    } finally {
+      await fsp.rm(tmp, { force: true }).catch(() => {});
+    }
+  }
+  if (!any) throw new HelperError('OCR_NO_TEXT', '未在所选区域识别到文字，请重新框选更清晰的区域。');
+  return lines.join('\n');
+}
+
+// ------------------------------ IPC ------------------------------
+ipcMain.on('bridge:to-host', (_event, message) => {
+  if (!message || typeof message !== 'object') return;
+  if (message.type === 'ask' && message.image !== undefined) {
+    // 只允许“图像分析”请求引用主进程最近一次选取的截图，渲染层不能伪造或注入图像数据。
+    const wantsImage = message.image === true;
+    delete message.image;
+    if (wantsImage && pendingImage) message.image = pendingImage;
+  }
+  sendToHost(message);
+});
+
+ipcMain.handle('app:select', async (_event, mode) => {
+  return startSelection(mode);
+});
+
+ipcMain.on('app:resize', (_event, height) => {
+  resizeBubble(height);
+});
+
+ipcMain.on('app:set-window-mode', (_event, idle) => {
+  setBubbleWindowMode(idle === true);
+});
+
+ipcMain.handle('app:copy', (_event, text) => {
+  try { clipboard.writeText(String(text ?? '')); return { ok: true }; } catch { return { ok: false }; }
+});
+
+ipcMain.handle('app:open-external', async (_event, url) => {
+  const value = String(url || '');
+  let parsed;
+  try { parsed = new URL(value); } catch { return { ok: false }; }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { ok: false };
+  try { await shell.openExternal(parsed.href); return { ok: true }; } catch { return { ok: false }; }
+});
+
+ipcMain.handle('overlay:data', () => pendingOverlay);
+
+ipcMain.on('overlay:confirm', (_event, rect) => {
+  if (!overlayResolve) return;
+  const resolveFn = overlayResolve;
+  overlayResolve = null;
+  if (!rect || typeof rect !== 'object') { resolveFn(null); return; }
+  const x = Number(rect.x), y = Number(rect.y), width = Number(rect.width), height = Number(rect.height);
+  if (![x, y, width, height].every(Number.isFinite) || width < 2 || height < 2) { resolveFn(null); return; }
+  resolveFn({ x, y, width, height });
+});
+
+ipcMain.on('overlay:cancel', () => {
+  if (!overlayResolve) return;
+  const resolveFn = overlayResolve;
+  overlayResolve = null;
+  resolveFn(null);
+});
+
+// ------------------------------ 生命周期 ------------------------------
+app.whenReady().then(() => {
+  log('app ready，创建浮窗');
+  screen.on('display-removed', () => { positionIfOffscreen(); });
+  screen.on('display-metrics-changed', () => { positionIfOffscreen(); });
+  createBubble();
+}).catch((error) => { log('whenReady 失败', error && error.stack ? error.stack : String(error)); });
+
+function positionIfOffscreen() {
+  if (!bubble || bubble.isDestroyed()) return;
+  const b = bubble.getBounds();
+  const width = windowMode === 'idle' ? IDLE_WIDTH : BUBBLE_WIDTH;
+  const height = windowMode === 'idle' ? IDLE_HEIGHT : b.height;
+  const displays = screen.getAllDisplays();
+  const visible = displays.some((d) => {
+    const a = d.workArea;
+    return b.x + b.width > a.x && b.x < a.x + a.width && b.y + b.height > a.y && b.y < a.y + a.height;
+  });
+  if (!visible) {
+    const pos = positionBubble(screen.getPrimaryDisplay(), width, height);
+    bubble.setBounds({ x: pos.x, y: pos.y, width, height });
+  }
+}
+
+app.on('window-all-closed', () => { /* 保持助手进程存活，等待宿主 */ });
+app.on('will-quit', () => {
+  try { globalShortcut.unregisterAll(); } catch { /* ignore */ }
+});
+app.on('activate', () => { if (!bubble || bubble.isDestroyed()) createBubble(); });
+process.on('uncaughtException', (error) => { log('uncaughtException', error && error.stack ? error.stack : String(error)); });
+process.on('unhandledRejection', (error) => { log('unhandledRejection', error && error.stack ? error.stack : String(error)); });

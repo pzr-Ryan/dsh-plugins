@@ -1,0 +1,18 @@
+# dependencies
+node_modules/
+
+# logs & temp
+*.log
+tmp/
+.helperdata/
+.userdata*/
+*.swp
+
+# local previews/test screenshots (not published)
+design/shots/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

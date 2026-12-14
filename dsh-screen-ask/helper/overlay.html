@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>框选区域</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0b0c0e; user-select: none; }
+  #shot { position: fixed; inset: 0; background-position: 0 0; background-repeat: no-repeat; background-size: 100% 100%; cursor: crosshair; }
+  .dim { position: fixed; background: rgba(11, 12, 14, 0.46); pointer-events: none; }
+  #rect { position: fixed; display: none; box-sizing: border-box; border: 2px solid #5DBB8E; border-radius: 4px; pointer-events: none;
+    box-shadow: 0 0 0 1px rgba(10,11,12,.85), 0 0 0 4px rgba(93,187,142,.22), 0 10px 40px rgba(0,0,0,.30); }
+  #size { position: fixed; display: none; pointer-events: none; font: 600 12px/1 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: #15171A; background: #5DBB8E; border: 2px solid #0A0B0C; border-radius: 6px; padding: 4px 7px; white-space: nowrap; box-shadow: 2px 2px 0 #0A0B0C; }
+  #hint { position: fixed; left: 50%; top: 18px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px;
+    font: 600 13px/1.4 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; color: #F6F1E6; background: rgba(21,23,26,.92);
+    border: 2px solid #0A0B0C; border-radius: 999px; padding: 8px 14px; box-shadow: 0 4px 0 rgba(0,0,0,.35); pointer-events: none; }
+  #hint .dot { width: 9px; height: 9px; border-radius: 50%; background: #5DBB8E; box-shadow: 0 0 0 2px #0A0B0C; }
+  #hint kbd { font: 700 11px/1 ui-monospace, Consolas, monospace; color: #15171A; background: #F6F1E6; border: 1.5px solid #0A0B0C; border-radius: 4px; padding: 3px 5px; }
+  #loading { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: #F6F1E6;
+    font: 600 14px/1 system-ui, "Segoe UI", "Microsoft YaHei", sans-serif; background: #0b0c0e; }
+</style>
+</head>
+<body>
+  <div id="shot"></div>
+  <div class="dim" id="dim-top"></div>
+  <div class="dim" id="dim-bottom"></div>
+  <div class="dim" id="dim-left"></div>
+  <div class="dim" id="dim-right"></div>
+  <div id="rect"></div>
+  <div id="size"></div>
+  <div id="hint"><span class="dot"></span><span>拖拽框选要识别的区域 · 松手识别</span><kbd>Esc</kbd><span>取消</span></div>
+  <div id="loading">正在准备屏幕画面…</div>
+<script src="./overlay.js"></script>
+</body>
+</html>

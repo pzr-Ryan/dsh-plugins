@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>识屏搜索</title>
+<link rel="stylesheet" href="./bubble.css">
+</head>
+<body>
+<div id="stage">
+  <div id="stack" class="stack">
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    <div id="menu" class="menu card hidden"></div>
+    <div id="mainPanel" class="main card hidden"></div>
+    <div id="bubble" class="bubble">
+      <div class="cat" id="cat" data-state="idle" title="识屏搜索">
+        <img class="cat-art" src="./xiaohei.png" width="42" height="42" alt="罗小黑" draggable="false">
+        <span class="state-dot"></span>
+      </div>
+      <button id="modeBtn" class="chip mode" type="button" title="选取方式"></button>
+      <button id="directionBtn" class="chip direction" type="button" title="搜索方向（点击切换，只影响下一次提问）"></button>
+      <button id="engineBtn" class="chip engine" type="button" title="搜索渠道（点击切换，只影响下一次提问）"></button>
+      <button id="hotkeyBtn" class="kbd" type="button" title="点击修改快捷键"></button>
+      <button id="selectBtn" class="go" type="button">选取</button>
+    </div>
+  </div>
+  <div id="idle" class="idle" role="button" tabindex="0" aria-label="识屏搜索待机，点击展开" title="点击展开识屏搜索">
+    <div class="idle-scene" aria-hidden="true">
+      <div class="idle-cat">
+        <div class="idle-frames" id="idleCat" data-frame="idle">
+          <img class="idle-cat-frame frame-idle" src="./idle/cat-idle.png" alt="" draggable="false">
+          <img class="idle-cat-frame frame-blink" src="./idle/cat-blink.png" alt="" draggable="false">
+          <img class="idle-cat-frame frame-yawn" src="./idle/cat-yawn.png" alt="" draggable="false">
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="./bubble.js"></script>
+</body>
+</html>

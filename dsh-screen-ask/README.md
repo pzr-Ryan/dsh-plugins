@@ -1,34 +1,41 @@
 # dsh-screen-ask
 
-DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌面区域 → 本地 OCR 识别文字 → 联网搜索并给出带来源的解答**。识别不到有效文字或文字过少时自动改为图像分析；浮窗空闲后会缩小成星月夜悬浮球，罗小黑趴在球上眨眼/打哈欠。
+DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌面区域或点击选取本地文件 → 本地 OCR/文件解析 → 联网搜索并给出带来源的解答**。支持在大屏阅读器中阅读长答案，并可在结果后继续追问；内置 DeepSeek 官网、DeepSeek Harness 渠道，也可自建 Anthropic/OpenAI 兼容搜索渠道。浮窗空闲后会缩小成星月夜悬浮球，罗小黑趴在球上眨眼/打哈欠。
 
-> 当前版本：`0.1.8`，适配 DSH `^0.3.0-rc.2`，仅支持 Windows 10/11 x64。
+> 当前版本：`0.2.0`，适配 DSH `^0.3.0-rc.2`，仅支持 Windows 10/11 x64。
 
 ## 功能特性
 
 - **桌面识屏**：点击浮窗「选取」或按全局快捷键（默认 `Ctrl+Alt+S`，可在浮窗上直接点击键帽重新录制）后框选区域；也可切换为全屏（光标所在显示器）。
+- **点击选取文件读取**：选取方式下拉新增「文件」。选中后主按钮变为「选文件」，沿用当前全局快捷键，弹出系统文件选择框；选中后自动解析并进入解答流程。
+  - 支持纯文本/代码/Markdown（自动识别 UTF-8/BOM、UTF-16LE、GBK/GB18030）、`docx`、`xlsx`、`pdf`（逐页渲染后本地 OCR，最多前 `file.maxPdfPages` 页）以及图片（PNG/JPEG 直接复用 OCR 与图像分析，其他图片格式先转换）。
+  - 旧版 `.doc`/`.xls`/`.ppt` 不支持，请另存为新格式；单个文件大小、文本长度、PDF 页数均有后台限额，解析在本地完成，内容按 `maxOcrChars` 截断后才会发送给模型。
 - **本地 OCR**：使用 Windows 自带的 `Windows.Media.Ocr`（默认 `zh-Hans-CN`），对选区做放大/分块/去重后再识别；截图与 OCR 都在本机完成。
 - **文字 / 图像 / 综合三种方向**：浮窗上的方向键可选「综合」「文字」「图像」。综合模式下文字为空或字少且无明显含义时，自动把选区截图作为图像发送；文字模式只发 OCR 文本；图像模式只发截图。
-- **双搜索渠道**：
+- **短词提问优化**：仅文字截图/文字解答路径下，去除空白标点后有效字符为 1–2 个时，自动补全宽泛语境（如「X 是什么、含义、用途、怎么做」）再搜索，不增加搜索/模型调用次数；综合模式字少且无明显含义时仍按原规则转为图像搜索。文字路径下若搜索未返回来源但模型给出了答案，会标注为基于模型知识回答。
+- **搜索渠道**：
   - **DeepSeek 官网（默认）**：走 DeepSeek 官方 Anthropic 兼容接口，由官方模型在一次调用中自行调用服务端 `web_search` 工具搜索并给出答案与来源。
   - **DeepSeek Harness**：先通过 DSH 的搜索能力获取来源，再由模型结合来源作答；也可以改为填写任意 OpenAI 兼容 API 地址、模型与 Key 环境变量直连。
+  - **自定义搜索渠道**：在后台设置页「自定义搜索渠道」卡片中新增渠道，填写名称、协议（Anthropic Messages 或 OpenAI 兼容）、API 地址、模型、API Key 环境变量名、输入/输出单价、超时等，最多 20 个；支持启用/停用、编辑、设为默认与删除。浮窗渠道下拉会自动列出全部已启用渠道；自定义渠道密钥只从对应环境变量读取，不回退 DeepSeek 账号或官方 Key，也不会落入日志/审计。
   - 渠道切换键始终显示在浮窗上，只影响下一次提问；渠道失败时不会自动切换或降级，只会提供「重试」与「改用另一渠道」按钮。
 - **费用上限**：后台为每个渠道配置输入/输出单价（美元/百万 token）、搜索预留 token、单次搜索费用等；每次提问前按「最大输出 + 搜索预留」做保守预检，超限则完全不发起网络请求；结果卡展示预估/实际费用、上限、币种、搜索次数与模型。
+- **大屏阅读**：解答面板顶部（「识屏解答」标题栏上方）常驻「大屏阅读」入口（生成中也可用）。点击后在同一浮窗窗口内展开阅读器：支持目录跳转、`A−`/`A+` 字号调节、复制全文、铺满屏幕/还原；`Ctrl+Shift+E` 开关、`Esc` 返回浮窗。阅读器不发起网络请求、不产生费用；头部的返回与渠道信息会正确显示自定义渠道名称。
+- **结果后追问**：获得答案后，结果卡底部固定显示追问输入条；按 `Enter` 发送、`Shift+Enter` 换行（输入法组合态不会误发送）。每轮追问沿用首轮渠道并重新联网搜索，不重传截图；回答区下方依次追加「追问 N」卡片，超过 2 轮时默认折叠较早轮次，可展开或清空追问。追问轮数与上下文长度受后台配置上限约束。
 - **罗小黑浮窗与待机悬浮球**：
   - 正常状态是深色胶囊状态栏：头像、选取方式、搜索方向、搜索渠道、快捷键键帽、选取按钮。
   - 长时间未使用后缩成**星月夜圆形悬浮球**，罗小黑正面抱住悬浮球，两只小爪子搭在球上；待机时不定时眨眼或打哈欠。待机悬浮球可**按住拖拽**到桌面任意位置（自动限制在当前显示器工作区内，拖拽松手不会误触唤醒），**点击**悬浮球恢复状态栏。
   - 待机触发时长与待机动画间隔均可在后台设置。
-- **后台设置页**：DSH 设置 →「识屏搜索」，可配置各渠道 API 地址、模型、API Key 环境变量名、价格、预算上限、OCR/输出上限、待机时长与动画间隔等；保存即时生效（新请求）。
+- **后台设置页**：DSH 设置 →「识屏搜索」，可配置各渠道 API 地址、模型、API Key 环境变量名、价格、自定义渠道、预算上限、OCR/输出上限、文件读取限额、追问限额、待机时长与动画间隔等；保存即时生效（新请求）。
 - **结果卡**：可编辑识别原文（修改后旧答案标记为「基于旧文本」）、复制答案/原文、重新选取、停止、重新解答、打开来源链接；Markdown 经白名单过滤后渲染，链接仅允许 http/https。
-- **隐私**：截图、裁剪图与 OCR 文本不落盘持久化；审计日志只记录耗时、token、费用、长度与错误码，不记录 OCR 原文、答案、查询内容或凭据。
+- **隐私**：截图、裁剪图与 OCR 文本不落盘持久化；本地文件仅在内存/临时目录解析并在用后清理，只有截断后的文本或用户选择的图像会发送给所配渠道；审计日志只记录耗时、token、费用、长度、来源类型与错误码，不记录 OCR 原文、答案、查询内容、文件名或凭据。
 
 ## 环境要求
 
-- Windows 10/11 x64（依赖 `Windows.Media.Ocr`、Windows PowerShell 5.1 与 Electron 助手窗口）。
+- Windows 10/11 x64（依赖 `Windows.Media.Ocr`、Windows PowerShell 5.1 与 Electron 助手窗口；PDF 解析使用系统自带的 `Windows.Data.Pdf`）。
 - DSH 桌面端 `0.3.0-rc.2` 或兼容的 `^0.3.0-rc.2` 版本。
 - OCR 需系统安装中文 OCR 语言包（本机验证为 `zh-Hans-CN`）。
 - 助手进程使用本机 `$DSH_HOME/electron/electron.exe`（DSH 运行时自带的 Electron）。
-- DeepSeek 官网渠道需要已登录 DeepSeek 账号，或通过配置的 API Key 环境变量（默认 `DEEPSEEK_API_KEY`）提供凭据；Harness 渠道默认使用当前 DSH 的默认模型与搜索配置。
+- DeepSeek 官网渠道需要已登录 DeepSeek 账号，或通过配置的 API Key 环境变量（默认 `DEEPSEEK_API_KEY`）提供凭据；Harness 渠道默认使用当前 DSH 的默认模型与搜索配置；自定义渠道需要在其配置的 API Key 环境变量中提供密钥（留空环境变量名则不发鉴权头）。
 
 ## 安装
 
@@ -48,56 +55,73 @@ pnpm add link:<绝对路径>\dsh-plugins\dsh-screen-ask
 2. 首次使用时进入 **DSH 设置 → 识屏搜索**：
    - 填写所选渠道的输入/输出单价（每百万 token），或关闭「单次费用上限」（默认上限为 `0.05 USD`；未填价格时若开启上限，预检会拒绝执行并提示先配置价格）。
    - 如使用自定义 API 地址，填写 `baseUrl` / `model` 与 API Key 环境变量名（填写的是环境变量名，不是 Key 本身）。
-3. 选择选取方式（框选/全屏）、方向（综合/文字/图像）、渠道（DeepSeek 官网/DeepSeek Harness），点击「选取」或按 `Ctrl+Alt+S`。
-4. 框选后自动识别并按当前方向发起解答；结果卡会显示识别原文、答案、来源、渠道、模型、费用和搜索次数。
-5. 浮窗闲置达到设定时长后缩成星月夜悬浮球；按住悬浮球可拖拽移动位置，点击悬浮球随时恢复成状态栏。
+   - 需要新搜索渠道时，在「自定义搜索渠道」卡片中新建并启用，可设为默认渠道；自定义渠道密钥需设置在对应环境变量中后重启 DSH/助手。
+3. 选择选取方式、方向（综合/文字/图像）、渠道，点击「选取」或按 `Ctrl+Alt+S`：
+   - **框选**：拖拽选择桌面区域；**全屏**：识别光标所在显示器的整屏；**文件**：弹出系统文件框，选择文本/文档/PDF/图片后自动读取并进入解答。
+4. 框选或选文件后自动识别并按当前方向发起解答；结果卡会显示识别原文/文件信息、答案、来源、渠道、模型、费用和搜索次数。
+5. 长答案可点击解答面板顶部「大屏阅读」进入阅读器（支持目录、字号、复制、铺满）；也可用 `Ctrl+Shift+E` 开关、`Esc` 返回。
+6. 获得答案后，在结果卡底部追问输入条继续提问（`Enter` 发送、`Shift+Enter` 换行）；每轮沿用首轮渠道并重新搜索。
+7. 浮窗闲置达到设定时长后缩成星月夜悬浮球；按住悬浮球可拖拽移动位置，点击悬浮球随时恢复成状态栏。
 
 ### 浮窗上的快捷键
 
 - 点击快捷键键帽进入录制状态，按任意组合键可重新绑定全局快捷键；若快捷键被系统或其他程序占用，会回滚到原快捷键并提示。
+- 「大屏阅读」在阅读器内支持 `Ctrl+Shift+E` 开关、`Esc` 返回浮窗；追问输入框中 `Enter` 发送、`Shift+Enter` 换行。
 
 ## 后台配置
 
-配置唯一真源为 `$DSH_HOME/screen-ask/budget.json`（Windows 默认 `%USERPROFILE%\.dsh\screen-ask\budget.json`），可在后台设置页修改，也可直接编辑文件（热加载，仅影响之后的新请求）。状态持久化在 `state.json`，审计日志在 `audit.log`。
+配置唯一真源为 `$DSH_HOME/screen-ask/budget.json`（Windows 默认 `%USERPROFILE%\.dsh\screen-ask\budget.json`），可在后台设置页修改，也可直接编辑文件（热加载，仅影响之后的新请求）。状态持久化在 `state.json`，审计日志在 `audit.log`。配置版本为 `version: 2`，旧版 `version: 1` 读取时会自动归一化（下次保存写回）。
 
 主要字段：
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `defaultEngine` | `official` | 初始搜索渠道：`official`（DeepSeek 官网）/ `harness`（DeepSeek Harness） |
+| `defaultEngine` | `official` | 初始搜索渠道；可为已启用的 `official` / `harness` / 任一自定义渠道 id |
 | `limitEnabled` | `true` | 是否启用单次搜索费用上限 |
 | `currency` | `USD` | 仅作费用展示的币种标签（不做汇率换算） |
 | `maxCostPerSearch` | `0.05` | 单次搜索费用上限 |
-| `maxOcrChars` | `1500` | 发送给模型的 OCR 文本最大字符数 |
+| `maxOcrChars` | `1500` | 发送给模型的识别文本最大字符数 |
 | `maxAnswerTokens` | `600` | 单次回答最大输出 token |
 | `maxSources` | `4` | 最多附带的搜索来源数 |
 | `sourceSnippetChars` | `300` | 每条来源摘要字符上限 |
+| `maxFollowUpChars` | `500` | 单次追问问题字符上限（1–2000） |
+| `maxFollowUpContextChars` | `3000` | 追问上下文总字符上限（200–20000）；超出时按固定顺序裁剪较早历史与首轮内容 |
+| `maxFollowUpRounds` | `6` | 带入上下文的最近已完成追问轮数上限（1–20） |
+| `file.maxFileBytes` | `10485760` | 本地文件大小上限（字节，65536–52428800） |
+| `file.maxTextChars` | `20000` | 单个文件解析文本最大字符数（500–50000），发送时还会按 `maxOcrChars` 截断 |
+| `file.maxPdfPages` | `5` | PDF 最多读取/OCR 的页数（1–20） |
 | `idleTimeoutSeconds` | `60` | 浮窗空闲进入待机悬浮球的时长（秒），`0` 表示不进入待机 |
 | `idleAnimationIntervalSeconds` | `5` | 待机时眨眼/打哈欠动画的基础间隔（秒），实际触发在基础值附近随机波动（±25%），范围 1–3600 |
 | `official.*` | 见默认配置 | 官网渠道的 `baseUrl`、`model`、`apiKeyEnv`、`inputPricePerMillion`、`outputPricePerMillion`、`maxUses`、`searchReserveTokens`、`extraFeePerSearch` |
 | `harness.*` | 见默认配置 | Harness 渠道的 `baseUrl`（留空则用 DSH 默认搜索+模型）、`model`、`apiKeyEnv`、`inputPricePerMillion`、`outputPricePerMillion`、`searchReserveTokens`、`searchCostPerSearch` |
+| `customChannels` | `[]` | 自定义渠道数组，最多 20 个；每项含 `id`、`name`、`protocol`（`anthropic`/`openai`）、`enabled`、`baseUrl`、`model`、`apiKeyEnv`、`inputPricePerMillion`、`outputPricePerMillion`、`searchReserveTokens`、`searchCostPerSearch`、`maxUses`、`timeoutMs` |
 
-- 价格字段为 `null` 表示未配置；开启费用上限且所选渠道价格缺失时，预检直接拒绝（不按 0 元放行）。
+状态字段（`state.json`）还包括当前选取方式 `mode`（`frame`/`fullscreen`/`file`）、当前渠道 `engine`（可为自定义渠道 id）和大屏阅读字号 `readerFontSize`（13–24，默认 16）。
+
+- 价格字段为 `null` 表示未配置；开启费用上限且所选渠道价格缺失时，预检直接拒绝（不按 0 元放行）。自定义渠道价格按渠道配置必填。
 - 官网渠道默认端点为 `https://api.deepseek.com/anthropic/v1/messages`，模型默认 `deepseek-v4-flash`，服务端搜索工具为 `web_search_20250305`；可通过 `official.baseUrl` 或环境变量 `DEEPSEEK_SEARCH_BASE_URL` 覆盖。
 - 官网渠道凭据优先使用 DSH 已登录的 DeepSeek 账号 token，其次使用 `ctx.credentials` / 环境变量中的 API Key。
 - Harness 渠道在 `harness.baseUrl` 留空时使用 `ctx.web.search` 获取来源、`ctx.llm.stream` 生成答案；填写 `harness.baseUrl` 后改为直连 OpenAI 兼容 `/chat/completions` 接口（仍需 DSH 默认模型或 `harness.model` 作为模型名）。
+- 自定义渠道：`anthropic` 协议使用 Anthropic Messages + 服务端 `web_search_20250305`（地址自动补 `/messages`）；`openai` 协议使用 DSH `ctx.web.search` 获取来源 + 自定义 OpenAI 兼容 `/chat/completions`（地址自动补 `/chat/completions`，含必要时的图像分析）。自定义渠道凭据严格只读 `process.env[apiKeyEnv]`，不回退 `DEEPSEEK_API_KEY`、不读 DSH 凭据/账号；`apiKeyEnv` 留空时不发鉴权头。
 
 ## 费用与隐私说明
 
-- **预检**：官网渠道按 `附加费 + (输入 + 搜索预留 + 输出换算) × 单价` 估算；Harness 渠道按 `单次搜索费 + 输入 × 单价 + 最大输出 × 单价` 估算；超过上限返回 `BUDGET_EXCEEDED`，不发起任何搜索/模型调用。
+- **预检**：官网渠道与 `anthropic` 自定义渠道按 `附加费 + (输入 + 搜索预留 + 输出换算) × 单价` 估算；Harness 与 `openai` 自定义渠道按 `单次搜索费 + 输入 × 单价 + 最大输出 × 单价` 估算；超过上限返回 `BUDGET_EXCEEDED`，不发起任何搜索/模型调用。
 - **事后核算**：根据响应或流式 usage 计算实际 token 费用，在结果卡展示；实际超限会写入审计并提示。usage 缺失时费用标记为未知，不伪造数值。
 - **无自动重试**：不自动重试、不自动切换渠道；手动「重试」或「改用另一渠道」会重新执行预检。
-- **截图与 OCR 仅在本地处理**；联网只发送截断后的 OCR 文本/查询词/来源上下文，图像模式下发送压缩后的选区截图。
-- 注意：使用 Harness 渠道进行图像分析时，图片会经过 DSH 附件服务，可能按 DSH 的附件存储策略持久化；官网渠道图片直接随本次请求发送。
-- 审计字段白名单：`ts`、`requestId`、`engine`、`outcome`、`durationMs`、`textChars`、`queryChars`、`answerChars`、`sourceCount`、`inputTokens`、`outputTokens`、`searchRequests`、`estimated`、`actual`、`limit`、`currency`、`overLimit`、`errorCode`、`confirmRequired`、`model`、`direction` 等，不包含原文、答案、查询或凭据。
+- **本地处理**：截图、OCR、文件解析都在本机完成；联网只发送截断后的识别文本/文件文本/查询词/来源上下文，图像模式下发送压缩后的选区截图或文件图像。大屏阅读与追问均不额外读取本地文件或重传截图（追问只发送问题与已有问答上下文并重新联网搜索）。
+- 注意：使用 Harness 渠道进行图像分析时，图片会经过 DSH 附件服务，可能按 DSH 的附件存储策略持久化；官网/自定义渠道图片直接随本次请求发送。
+- 审计字段白名单：`ts`、`requestId`、`engine`、`outcome`、`durationMs`、`textChars`、`queryChars`、`answerChars`、`sourceCount`、`inputTokens`、`outputTokens`、`searchRequests`、`estimated`、`actual`、`limit`、`currency`、`overLimit`、`errorCode`、`confirmRequired`、`model`、`direction`、`inputKind`、`imageBytes`、`inputSource`、`fileKind`、`threadId`、`isFollowUp`、`followUpRound`、`contextChars`、`historyRounds`、`droppedRounds` 等，不包含原文、答案、查询、文件名或凭据。
 
 ## 已知限制
 
-- 仅支持 Windows；V1 不包含 macOS/Linux。
+- 仅支持 Windows；不支持 macOS/Linux。
 - 框选不能跨显示器；多显示器与混合 DPI 已按物理像素换算实现，但当前机器只在单显示器上实测过。
+- 文件读取通过系统文件选择框完成，不支持在桌面/资源管理器中直接点选文件的全局钩子。
+- 文件解析支持文本/代码/Markdown、`docx`、`xlsx`、`pdf` 与常见图片；旧版 `.doc`/`.xls`/`.ppt` 以及加密 PDF 不支持，会提示另存或选择其他文件。
 - UAC/锁屏等安全桌面无法截图；独占全屏或 DRM 受保护内容可能截到黑屏；管理员权限窗口无法被未提权的 DSH 悬浮窗覆盖/截取。
-- V1 不持久化 OCR 文本与答案历史。
-- 图像分析需要所选渠道的模型支持视觉输入；如 Harness 默认模型不支持图片，会提示切换到官网渠道。
+- 不持久化 OCR 文本、答案历史与追问线程；大屏阅读的字号会保存，阅读位置不保存。
+- 图像分析需要所选渠道的模型支持视觉输入；如 Harness 默认模型不支持图片，会提示切换到其他渠道。
 
 ## 目录结构
 
@@ -108,26 +132,31 @@ dsh-screen-ask/
 ├── README.md
 ├── assets/                   # 插件图标与原作角色参考素材
 ├── src/                      # Host 半：配置、预算、渠道、服务、HTTP、助手进程管理
-|   ├── config.js             # 默认配置与校验、预检与费用计算
-|   ├── service.js            # 请求调度、渠道选择、审计、状态快照
+|   ├── config.js             # 默认配置与校验、预检与费用计算、追问上下文与提示词
+|   ├── channels.js           # 渠道解析/列表/预算口径
+|   ├── service.js            # 请求调度、渠道分派、追问线程、审计、状态快照
 |   ├── official.js           # DeepSeek 官网渠道客户端
 |   ├── harness.js            # DeepSeek Harness 渠道（DSH 搜索/模型或直连 API）
+|   ├── custom.js             # 自定义 Anthropic/OpenAI 兼容渠道执行
 |   ├── http.js               # 后台设置页配置 API
 |   ├── helper-host.js        # 启动 Electron 助手并双向通信
 |   ├── image.js              # 图像数据校验
-|   ├── query.js              # OCR 文本清洗与查询词提取
+|   ├── query.js              # OCR 文本清洗与查询词提取（含短词语境化）
 |   ├── audit.js              # 审计日志（不记原文/凭据）
 |   └── index.js              # 插件入口
 ├── helper/                   # Electron 桌面助手
-|   ├── main.cjs              # 浮窗/选区遮罩/截屏/OCR/全局快捷键/待机窗口切换
+|   ├── main.cjs              # 浮窗/选区遮罩/截屏/OCR/文件选择/大屏阅读窗口/待机窗口切换与拖拽
 |   ├── preload.cjs           # 安全桥接 API
-|   ├── bubble.js / bubble.css / index.html  # 浮窗状态栏与待机悬浮球 UI
+|   ├── bubble.js / bubble.css / index.html  # 浮窗状态栏、大屏阅读器与待机悬浮球 UI
+|   ├── reader-model.cjs      # 大屏阅读分块/目录/窗口尺寸计算
+|   ├── file-source.cjs       # 本地文件读取与解析（文本/docx/xlsx/pdf/图片）
 |   ├── overlay.html / overlay.js            # 框选遮罩
 |   ├── vision.cjs / ocr.ps1                 # 截图评估与 Windows.Media.Ocr
+|   ├── pdf-render.ps1 / image-convert.ps1   # PDF 页渲染与图片格式转换
 |   ├── idle/                 # 星月夜球 + 罗小黑待机/眨眼/打哈欠帧
 |   └── xiaohei.png           # 浮窗头像
-├── lib/client.js             # DSH 设置页（识屏搜索配置表单）
-├── test/                     # node:test 单元测试（74 项）
+├── lib/client.js             # DSH 设置页（识屏搜索配置表单，含自定义渠道卡片）
+├── test/                     # node:test 单元测试（169 项）
 ├── scripts/                  # 开发/验证脚本与 GitHub 同步脚本
 ├── design/                   # 设计预览、生成帧脚本与原始素材
 └── .gitignore
@@ -146,7 +175,7 @@ dsh-screen-ask/
 ## 开发与测试
 
 ```powershell
-# 运行单元测试（Node 22+；推荐 Node 24）
+# 运行单元测试（Node 22+；推荐 Node 24），共 169 项
 $files = Get-ChildItem test -Filter *.test.js | ForEach-Object { $_.FullName }
 node --test @files
 ```

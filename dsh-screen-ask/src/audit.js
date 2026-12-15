@@ -23,6 +23,7 @@ export function auditEntry(fields) {
     'ts', 'requestId', 'engine', 'outcome', 'durationMs', 'textChars', 'queryChars', 'answerChars',
     'sourceCount', 'inputTokens', 'outputTokens', 'searchRequests', 'estimated', 'actual', 'limit',
     'currency', 'overLimit', 'errorCode', 'confirmRequired', 'model', 'inputKind', 'imageBytes', 'direction',
+    'inputSource', 'fileKind', 'threadId', 'isFollowUp', 'followUpRound', 'contextChars', 'historyRounds', 'droppedRounds',
   ];
   const out = {};
   for (const key of allowed) {

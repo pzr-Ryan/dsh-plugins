@@ -4,7 +4,8 @@
  * 只在用户当前选择的渠道是 official 时调用；绝不自动降级或切换到 Harness。
  */
 import { AppError } from './errors.js';
-import { OFFICIAL_INSTRUCTIONS, OFFICIAL_IMAGE_INSTRUCTIONS } from './config.js';
+import { OFFICIAL_INSTRUCTIONS, OFFICIAL_IMAGE_INSTRUCTIONS, OFFICIAL_SHORT_WORD_INSTRUCTIONS } from './config.js';
+import { buildShortContextNote, buildBroadQueries } from './query.js';
 
 export const DEEPSEEK_DEFAULT_BASE_URL = 'https://api.deepseek.com/anthropic/v1';
 export const DEEPSEEK_DEFAULT_MODEL = 'deepseek-v4-flash';
@@ -76,22 +77,49 @@ export async function resolveOfficialAuth(ctx, endpoint, credentialRefFactory, e
   throw new AppError('OFFICIAL_SEARCH_UNAVAILABLE', '使用 DeepSeek 官网搜索需要登录 DeepSeek 账号或配置 DEEPSEEK_API_KEY。请先在 DSH 登录 DeepSeek 账号，或添加 API Key 后重试。');
 }
 
-export function buildOfficialBody(config, text, image) {
-  const content = image
-    ? [
-        { type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.data } },
-        { type: 'text', text: OFFICIAL_IMAGE_INSTRUCTIONS },
-      ]
-    : [{ type: 'text', text: OFFICIAL_INSTRUCTIONS + '\n\n' + text }];
+/**
+ * 构造 Anthropic Messages + web_search_20250305 请求体（官网与自定义 anthropic 渠道共用请求形状）。
+ * text 路径可选 shortWord：保留原短词并附上语境说明与宽泛查询候选。
+ * @param {{model:string, maxTokens:number, text?:string, image?:object, maxUses:number, shortWord?:boolean}} opts
+ */
+export function buildAnthropicBody({ model, maxTokens, text, image, maxUses, shortWord = false }) {
+  let content;
+  if (image) {
+    content = [
+      { type: 'image', source: { type: 'base64', media_type: image.mimeType, data: image.data } },
+      { type: 'text', text: OFFICIAL_IMAGE_INSTRUCTIONS },
+    ];
+  } else {
+    let prompt = OFFICIAL_INSTRUCTIONS + '\n\n' + text;
+    if (shortWord) {
+      // 保留原短词，并附上语境说明与宽泛查询候选；不做引号精确匹配。
+      prompt += '\n\n' + OFFICIAL_SHORT_WORD_INSTRUCTIONS;
+      prompt += '\n' + buildShortContextNote(text);
+      const variants = buildBroadQueries(text);
+      if (variants.length > 0) prompt += '\n可参考的宽泛查询：' + variants.join('；');
+    }
+    content = [{ type: 'text', text: prompt }];
+  }
   return {
-    model: config.official.model || DEEPSEEK_DEFAULT_MODEL,
-    max_tokens: config.maxAnswerTokens,
+    model,
+    max_tokens: maxTokens,
     messages: [
       { role: 'user', content },
     ],
-    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: config.official.maxUses }],
+    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: maxUses }],
     thinking: { type: 'disabled' },
   };
+}
+
+export function buildOfficialBody(config, text, image, options = {}) {
+  return buildAnthropicBody({
+    model: config.official.model || DEEPSEEK_DEFAULT_MODEL,
+    maxTokens: config.maxAnswerTokens,
+    text,
+    image,
+    maxUses: config.official.maxUses,
+    shortWord: Boolean(options && options.shortWord) && !image,
+  });
 }
 
 function collectCitationSnippets(blocks) {
@@ -107,17 +135,27 @@ function collectCitationSnippets(blocks) {
   return map;
 }
 
-/** 解析官方响应：答案文本、去重来源、usage。无 web_search_tool_result 视为失败。 */
-export function parseOfficialResponse(payload, config) {
+/**
+ * 解析官方响应：答案文本、去重来源、usage。
+ * 默认严格：无 web_search_tool_result 视为失败；文字路径传 allowNoSources 时允许 sources=0，
+ * 只要答案非空即正常返回并标记 knowledgeFallback（仅空答案失败）。图像路径始终严格。
+ * options 也可携带自定义 anthropic 渠道的 { code, label, detail } 以复用解析与错误码；内置调用不传，文案逐字不变。
+ */
+export function parseOfficialResponse(payload, config, options = {}) {
+  const meta = options && typeof options === 'object' ? options : {};
+  const code = meta.code || 'OFFICIAL_SEARCH_FAILED';
+  const label = meta.label || 'DeepSeek 官方接口';
+  const detail = meta.detail;
   const blocks = Array.isArray(payload?.content) ? payload.content : [];
   const resultBlocks = blocks.filter((b) => b && b.type === 'web_search_tool_result');
   const answers = blocks.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text);
   const answer = answers.join('\n').trim();
-  if (resultBlocks.length === 0) {
-    throw new AppError('OFFICIAL_SEARCH_FAILED', 'DeepSeek 官方接口没有返回联网搜索结果（未触发搜索），本次解答失败。');
+  const allowNoSources = Boolean(options && options.allowNoSources);
+  if (resultBlocks.length === 0 && !allowNoSources) {
+    throw new AppError(code, label + '没有返回联网搜索结果（未触发搜索），本次解答失败。', detail);
   }
   if (answer === '') {
-    throw new AppError('OFFICIAL_SEARCH_FAILED', 'DeepSeek 官方接口未返回答案文本，请重试。');
+    throw new AppError(code, label + '未返回答案文本，请重试。', detail);
   }
   const citationSnippets = collectCitationSnippets(blocks);
   const seen = new Set();
@@ -155,10 +193,11 @@ export function parseOfficialResponse(payload, config) {
   } else {
     usage = { missing: true, searchRequests: resultBlocks.length };
   }
-  return { answer, sources, usage };
+  const knowledgeFallback = allowNoSources && sources.length === 0;
+  return { answer, sources, usage, ...(knowledgeFallback ? { knowledgeFallback: true } : {}) };
 }
 
-function errorDetailFromBody(text) {
+export function errorDetailFromBody(text) {
   if (!text) return '';
   try {
     const parsed = JSON.parse(text);
@@ -173,12 +212,12 @@ function errorDetailFromBody(text) {
  * 执行一次官网搜索解答。
  * @returns {Promise<{answer:string,sources:Array,usage:object}>}
  */
-export async function runOfficialSearch({ ctx, config, text, image, signal, fetchImpl = globalThis.fetch, credentialRef }) {
+export async function runOfficialSearch({ ctx, config, text, image, signal, fetchImpl = globalThis.fetch, credentialRef, shortWord = false, allowNoSources }) {
   if (signal?.aborted) throw abortError();
   const endpoint = officialEndpoint(config);
   const auth = await resolveOfficialAuth(ctx, endpoint, credentialRef, config?.official?.apiKeyEnv);
   if (signal?.aborted) throw abortError();
-  const body = buildOfficialBody(config, text, image);
+  const body = buildOfficialBody(config, text, image, { shortWord: Boolean(shortWord) && !image });
   let response;
   try {
     response = await fetchImpl(endpoint, {
@@ -219,5 +258,7 @@ export async function runOfficialSearch({ ctx, config, text, image, signal, fetc
     if (isAbort(error, signal)) throw abortError();
     throw new AppError('OFFICIAL_SEARCH_FAILED', 'DeepSeek 官方接口返回了无法解析的响应。');
   }
-  return parseOfficialResponse(payload, config);
+  // 文字路径允许无来源（非空答案走知识兜底）；图像/图像搜索仍要求来源。
+  const noSourcesOk = image ? false : (allowNoSources === undefined ? true : Boolean(allowNoSources));
+  return parseOfficialResponse(payload, config, { allowNoSources: noSourcesOk });
 }

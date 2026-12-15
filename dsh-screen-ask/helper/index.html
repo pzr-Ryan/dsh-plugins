@@ -35,7 +35,19 @@
       </div>
     </div>
   </div>
+  <div id="reader" class="reader hidden" role="dialog" aria-modal="true" aria-label="大屏阅读答案">
+    <div class="reader-shell">
+      <div class="reader-head" id="readerHead"></div>
+      <div class="reader-body">
+        <aside class="reader-toc hidden" id="readerToc" aria-label="目录"></aside>
+        <div class="reader-scroll" id="readerScroll" tabindex="0">
+          <div class="reader-content" id="readerContent"></div>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
+<script src="./reader-model.cjs"></script>
 <script src="./bubble.js"></script>
 </body>
 </html>

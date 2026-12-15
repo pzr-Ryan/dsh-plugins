@@ -7,6 +7,7 @@ import { createService } from '../src/service.js';
 import { defaultConfig, writeConfig, readConfig, estimateCost } from '../src/config.js';
 import { AppError } from '../src/errors.js';
 import { readState } from '../src/state.js';
+import { buildBroadQuery, buildShortPromptText, extractQuery } from '../src/query.js';
 
 function tempFiles() {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-screen-ask-svc-'));
@@ -405,7 +406,7 @@ test('state snapshot, handleMessage state updates and settings config API', asyn
     await service.handleMessage({ type: 'get-state' }, c.emit);
     const st = c.events[0];
     assert.equal(st.type, 'state');
-    assert.deepEqual(st.state, { engine: 'official', mode: 'frame', hotkey: 'Control+Alt+S', direction: 'auto' });
+    assert.deepEqual(st.state, { engine: 'official', mode: 'frame', hotkey: 'Control+Alt+S', direction: 'auto', readerFontSize: 16 });
     assert.equal(st.hotkeyDisplay, 'Ctrl+Alt+S');
     assert.equal(st.configSummary.defaultEngine, 'official');
     assert.equal(st.configSummary.limitEnabled, true);
@@ -429,7 +430,7 @@ test('state snapshot, handleMessage state updates and settings config API', asyn
     assert.equal(c.events.at(-1).code, 'INVALID_HOTKEY');
     await service.handleMessage({ type: 'wat' }, c.emit);
     assert.equal(c.events.at(-1).code, 'UNKNOWN_MESSAGE');
-    assert.deepEqual(readState(f.stateFile), { engine: 'harness', mode: 'fullscreen', hotkey: 'Control+Shift+A', direction: 'auto' });
+    assert.deepEqual(readState(f.stateFile), { engine: 'harness', mode: 'fullscreen', hotkey: 'Control+Shift+A', direction: 'auto', readerFontSize: 16 });
 
     const settings = service.getConfigForSettings();
     assert.equal(settings.ok, true);
@@ -818,6 +819,749 @@ test('setDirection validates, persists and is included in state snapshot and sta
     service.handleMessage({ type: 'set-direction', direction: 'bogus' }, (e) => events.push(e));
     assert.equal(events.at(-1).type, 'error');
     assert.equal(readState(f.stateFile).direction, 'text');
+  } finally {
+    f.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v0.2.0：自定义搜索渠道（分派、engineName、configSummary.channels、state 清理）
+// ---------------------------------------------------------------------------
+
+function customChannel(overrides = {}) {
+  return {
+    id: 'custom-myb',
+    name: '我的渠道',
+    protocol: 'anthropic',
+    enabled: true,
+    baseUrl: 'https://custom.example/v1',
+    model: 'custom-model',
+    apiKeyEnv: 'MY_CUSTOM_KEY',
+    inputPricePerMillion: 1,
+    outputPricePerMillion: 2,
+    searchReserveTokens: 4000,
+    searchCostPerSearch: 0,
+    maxUses: 3,
+    timeoutMs: 60000,
+    ...overrides,
+  };
+}
+
+test('custom anthropic channel: defaultEngine drives fresh state, dispatches via runCustomAnthropic, reports engineName and channels summary', async () => {
+  const f = tempFiles();
+  try {
+    const anth = customChannel({ id: 'custom-anth', name: '我的 Anthropic 渠道', protocol: 'anthropic', model: 'anth-model', searchCostPerSearch: 0.01 });
+    const oa = customChannel({ id: 'custom-oa', name: '我的 OpenAI 渠道', protocol: 'openai', model: 'oa-model', searchReserveTokens: 0 });
+    const off = customChannel({ id: 'custom-off', name: '停用渠道', enabled: false });
+    writeConfig({ ...makeCfg({ defaultEngine: 'custom-anth' }), customChannels: [anth, oa, off] }, f.budgetFile);
+    const calls = { official: 0, harness: 0, anth: [], oa: 0 };
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => { calls.official += 1; throw new Error('official must not run'); },
+      runHarness: async () => { calls.harness += 1; throw new Error('harness must not run'); },
+      runCustomAnthropic: async (args) => {
+        calls.anth.push(args);
+        return {
+          answer: 'CUSTOM_SECRET_ANSWER',
+          sources: [{ url: 'https://c.example/1', title: 'C' }],
+          usage: { inputTokens: 1000, outputTokens: 200, searchRequests: 1, missing: false },
+        };
+      },
+      runCustomOpenAi: async () => { calls.oa += 1; throw new Error('custom openai must not run'); },
+    });
+    service.start();
+    const snap = service.stateSnapshot();
+    assert.equal(snap.state.engine, 'custom-anth');
+    assert.equal(snap.configSummary.defaultEngine, 'custom-anth');
+    assert.deepEqual(snap.configSummary.channels, [
+      { id: 'official', name: 'DeepSeek 官网', protocol: 'anthropic', builtin: true },
+      { id: 'harness', name: 'DeepSeek Harness', protocol: 'openai', builtin: true },
+      { id: 'custom-anth', name: '我的 Anthropic 渠道', protocol: 'anthropic', builtin: false },
+      { id: 'custom-oa', name: '我的 OpenAI 渠道', protocol: 'openai', builtin: false },
+    ]);
+
+    const text = '如何安装这个软件并登录？';
+    const c = collect();
+    await service.ask({ id: 'ca1', text }, c.emit);
+    assert.equal(calls.official, 0);
+    assert.equal(calls.harness, 0);
+    assert.equal(calls.oa, 0);
+    assert.equal(calls.anth.length, 1);
+    const args = calls.anth[0];
+    assert.equal(args.channel.id, 'custom-anth');
+    assert.equal(args.channel.name, '我的 Anthropic 渠道');
+    assert.equal(args.channel.model, 'anth-model');
+    assert.equal(args.config.currency, 'USD');
+    assert.equal(args.text, text);
+    assert.equal(args.image, null);
+    assert.equal(args.signal.aborted, false);
+    assert.deepEqual(c.events.map((e) => e.type), ['status', 'sources', 'delta', 'done']);
+    const done = c.events.at(-1);
+    assert.equal(done.id, 'ca1');
+    assert.equal(done.engine, 'custom-anth');
+    assert.equal(done.engineName, '我的 Anthropic 渠道');
+    assert.equal(done.model, 'anth-model');
+    assert.equal(done.answer, 'CUSTOM_SECRET_ANSWER');
+    assert.equal(done.sources[0].url, 'https://c.example/1');
+    assert.equal(done.query, extractQuery(text));
+    assert.equal(done.inputKind, 'text');
+    // 自定义 anthropic 成本口径：fee=searchCostPerSearch + 单价。
+    assert.equal(done.cost.actual, Math.round((0.01 + (1000 * 1 + 200 * 2) / 1e6) * 1e8) / 1e8);
+    assert.equal(done.cost.missing, false);
+    assert.equal(done.cost.limit, 1);
+    const audit = readFileSync(f.auditFile, 'utf8');
+    assert.ok(audit.includes('"engine":"custom-anth"'));
+    assert.ok(audit.includes('"outcome":"done"'));
+    assert.ok(!audit.includes('CUSTOM_SECRET_ANSWER'));
+    assert.ok(!audit.includes('如何安装这个软件并登录'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('custom openai channel dispatches via runCustomOpenAi with provider/query, image forwarding and engineName', async () => {
+  const f = tempFiles();
+  try {
+    const oa = customChannel({ id: 'custom-oa', name: 'OpenAI 兼容渠道', protocol: 'openai', model: 'oa-model', searchReserveTokens: 0, searchCostPerSearch: 0.002 });
+    writeConfig({ ...makeCfg({ defaultEngine: 'custom-oa' }), customChannels: [oa] }, f.budgetFile);
+    const calls = { official: 0, harness: 0, anth: 0, oa: [] };
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => { calls.official += 1; throw new Error('official must not run'); },
+      runHarness: async () => { calls.harness += 1; throw new Error('harness must not run'); },
+      runCustomAnthropic: async () => { calls.anth += 1; throw new Error('custom anthropic must not run'); },
+      runCustomOpenAi: async (args) => {
+        calls.oa.push(args);
+        args.onSources([{ url: 'https://oa.example/src', title: 'S' }]);
+        args.onDelta('流式');
+        args.onDelta('答案');
+        return {
+          answer: '流式答案',
+          sources: [{ url: 'https://oa.example/src', title: 'S' }],
+          usage: { inputTokens: 100, outputTokens: 20, searchRequests: 1, missing: false },
+        };
+      },
+    });
+    service.start();
+    assert.equal(service.stateSnapshot().state.engine, 'custom-oa');
+    assert.equal(service.stateSnapshot().configSummary.channels.at(-1).id, 'custom-oa');
+
+    const text = '如何配置这个软件？';
+    const c = collect();
+    await service.ask({ id: 'oa1', text }, c.emit);
+    assert.equal(calls.official, 0);
+    assert.equal(calls.harness, 0);
+    assert.equal(calls.anth, 0);
+    assert.equal(calls.oa.length, 1);
+    const a1 = calls.oa[0];
+    assert.equal(a1.channel.id, 'custom-oa');
+    assert.equal(a1.channel.name, 'OpenAI 兼容渠道');
+    assert.equal(a1.channel.model, 'oa-model');
+    assert.equal(a1.text, text);
+    assert.equal(a1.image, null);
+    assert.equal(a1.query, extractQuery(text));
+    assert.equal(a1.provider, 'deepseek-account');
+    assert.equal(a1.maxTokens, undefined);
+    assert.equal(a1.config.maxAnswerTokens, 600);
+    assert.equal(typeof a1.onSources, 'function');
+    assert.equal(typeof a1.onDelta, 'function');
+    assert.deepEqual(c.events.map((e) => e.type), ['status', 'sources', 'delta', 'delta', 'done']);
+    const done = c.events.at(-1);
+    assert.equal(done.engine, 'custom-oa');
+    assert.equal(done.engineName, 'OpenAI 兼容渠道');
+    assert.equal(done.model, 'oa-model');
+    assert.equal(done.answer, '流式答案');
+    assert.equal(done.query, a1.query);
+    assert.equal(done.cost.actual, Math.round((0.002 + (100 * 1 + 20 * 2) / 1e6) * 1e8) / 1e8);
+
+    // 图像输入：截图原样透传给自定义渠道；query 为空串。
+    const c2 = collect();
+    await service.ask({ id: 'oa2', text: '', image: { mimeType: 'image/jpeg', data: JPEG_B64 } }, c2.emit);
+    assert.equal(calls.oa.length, 2);
+    const a2 = calls.oa[1];
+    assert.equal(a2.text, '');
+    assert.equal(a2.image.data, JPEG_B64);
+    assert.equal(a2.query, '');
+    const done2 = c2.events.at(-1);
+    assert.equal(done2.type, 'done');
+    assert.equal(done2.inputKind, 'image');
+    assert.equal(done2.engineName, 'OpenAI 兼容渠道');
+
+    const audit = readFileSync(f.auditFile, 'utf8');
+    assert.ok(audit.includes('"engine":"custom-oa"'));
+    assert.ok(!audit.includes('流式答案'));
+    assert.ok(!audit.includes('如何配置这个软件'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('custom channel failure reports engineName, CUSTOM_SEARCH_FAILED code, detail and canSwitchEngine', async () => {
+  const f = tempFiles();
+  try {
+    const anth = customChannel({ id: 'custom-anth', name: '我的渠道', protocol: 'anthropic' });
+    writeConfig({ ...makeCfg({ defaultEngine: 'custom-anth' }), customChannels: [anth] }, f.budgetFile);
+    let called = 0;
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => { throw new Error('official must not run'); },
+      runHarness: async () => { throw new Error('harness must not run'); },
+      runCustomAnthropic: async () => {
+        called += 1;
+        throw new AppError('CUSTOM_SEARCH_FAILED', '自定义搜索渠道「我的渠道」接口鉴权失败（HTTP 401），请检查 API Key 环境变量「MY_CUSTOM_KEY」。', {
+          engine: 'custom-anth', engineName: '我的渠道', status: 401,
+        });
+      },
+    });
+    service.start();
+    const c = collect();
+    await service.ask({ id: 'e1', text: '问题' }, c.emit);
+    assert.equal(called, 1);
+    assert.deepEqual(c.events.map((e) => e.type), ['status', 'error']);
+    const err = c.events.at(-1);
+    assert.equal(err.code, 'CUSTOM_SEARCH_FAILED');
+    assert.equal(err.engine, 'custom-anth');
+    assert.equal(err.engineName, '我的渠道');
+    assert.equal(err.retryable, true);
+    assert.equal(err.canSwitchEngine, true);
+    assert.equal(err.detail.engine, 'custom-anth');
+    assert.equal(err.detail.status, 401);
+    assert.equal(err.message.includes('MY_CUSTOM_KEY'), true); // 错误给用户看；审计不记
+    const audit = readFileSync(f.auditFile, 'utf8');
+    assert.ok(audit.includes('"errorCode":"CUSTOM_SEARCH_FAILED"'));
+    assert.ok(audit.includes('"engine":"custom-anth"'));
+    assert.ok(audit.includes('"outcome":"error"'));
+    assert.ok(!audit.includes('MY_CUSTOM_KEY'));
+    assert.ok(!audit.includes('问题'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('custom channel unavailable (missing env) surfaces CUSTOM_SEARCH_UNAVAILABLE with engine metadata and is switchable', async () => {
+  const f = tempFiles();
+  try {
+    const envName = 'DSH_SCREEN_ASK_SURELY_MISSING_CUSTOM_KEY';
+    delete process.env[envName];
+    const anth = customChannel({ id: 'custom-env', name: '需要密钥的渠道', protocol: 'anthropic', apiKeyEnv: envName });
+    writeConfig({ ...makeCfg({ defaultEngine: 'custom-env' }), customChannels: [anth] }, f.budgetFile);
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => { throw new Error('official must not run'); },
+      runHarness: async () => { throw new Error('harness must not run'); },
+    });
+    service.start();
+    const c = collect();
+    await service.ask({ id: 'e2', text: '需要联网搜索的问题' }, c.emit);
+    assert.deepEqual(c.events.map((e) => e.type), ['status', 'error']);
+    const err = c.events.at(-1);
+    assert.equal(err.code, 'CUSTOM_SEARCH_UNAVAILABLE');
+    assert.equal(err.engine, 'custom-env');
+    assert.equal(err.engineName, '需要密钥的渠道');
+    assert.equal(err.retryable, true);
+    assert.equal(err.canSwitchEngine, true);
+    assert.equal(err.detail.engine, 'custom-env');
+    assert.equal(err.detail.apiKeyEnv, envName);
+    const audit = readFileSync(f.auditFile, 'utf8');
+    assert.ok(audit.includes('"errorCode":"CUSTOM_SEARCH_UNAVAILABLE"'));
+    assert.ok(!audit.includes('需要联网搜索的问题'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('broken config fallback error uses builtin official engine/name', async () => {
+  const f = tempFiles();
+  try {
+    writeFileSync(f.budgetFile, '{bad json', 'utf8');
+    const service = createService({ ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile });
+    service.start();
+    const c = collect();
+    await service.ask({ id: 'b1', text: '问题' }, c.emit);
+    const err = c.events.at(-1);
+    assert.equal(err.type, 'error');
+    assert.equal(err.code, 'CONFIG_INVALID');
+    assert.equal(err.engine, 'official');
+    assert.equal(err.engineName, 'DeepSeek 官网');
+    assert.equal(err.canSwitchEngine, false);
+    assert.equal(err.retryable, false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('setEngine accepts enabled custom channels, persists custom engine and rejects disabled/unknown/broken-config channels', () => {
+  const f = tempFiles();
+  try {
+    writeConfig({
+      ...makeCfg(),
+      customChannels: [
+        customChannel({ id: 'custom-anth', name: '自定义 A' }),
+        customChannel({ id: 'custom-disabled', name: '已停用渠道', enabled: false }),
+      ],
+    }, f.budgetFile);
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => { throw new Error('must not run'); },
+      runHarness: async () => { throw new Error('must not run'); },
+    });
+    service.start();
+    const snap = service.setEngine('custom-anth');
+    assert.equal(snap.state.engine, 'custom-anth');
+    assert.equal(snap.configSummary.channels.some((c) => c.id === 'custom-anth' && c.builtin === false), true);
+    assert.equal(snap.configSummary.channels.some((c) => c.id === 'custom-disabled'), false);
+    assert.equal(readState(f.stateFile).engine, 'custom-anth');
+    assert.equal(service.stateSnapshot().state.engine, 'custom-anth');
+
+    // handleMessage set-engine 同样支持自定义渠道。
+    const c = collect();
+    service.handleMessage({ type: 'set-engine', engine: 'official' }, c.emit);
+    assert.equal(c.events.at(-1).type, 'state');
+    assert.equal(c.events.at(-1).state.engine, 'official');
+    service.handleMessage({ type: 'set-engine', engine: 'custom-anth' }, c.emit);
+    assert.equal(c.events.at(-1).state.engine, 'custom-anth');
+    assert.equal(readState(f.stateFile).engine, 'custom-anth');
+
+    assert.throws(() => service.setEngine('custom-disabled'), (e) => e.code === 'INVALID_ENGINE');
+    service.handleMessage({ type: 'set-engine', engine: 'custom-disabled' }, c.emit);
+    assert.equal(c.events.at(-1).type, 'error');
+    assert.equal(c.events.at(-1).code, 'INVALID_ENGINE');
+    assert.throws(() => service.setEngine('custom-missing'), (e) => e.code === 'INVALID_ENGINE');
+    assert.throws(() => service.setEngine('bogus'), (e) => e.code === 'INVALID_ENGINE');
+    assert.equal(readState(f.stateFile).engine, 'custom-anth');
+
+    // 配置损坏时只允许内置 official/harness；自定义渠道不可用。
+    writeFileSync(f.budgetFile, '{bad json', 'utf8');
+    assert.throws(() => service.setEngine('custom-anth'), (e) => e.code === 'INVALID_ENGINE');
+    assert.equal(service.setEngine('harness').state.engine, 'harness');
+    assert.equal(readState(f.stateFile).engine, 'harness');
+    assert.equal(service.setEngine('official').state.engine, 'official');
+    assert.equal(readState(f.stateFile).engine, 'official');
+    const brokenSnap = service.stateSnapshot();
+    assert.equal(brokenSnap.configSummary, null);
+    assert.equal(brokenSnap.configError.code, 'CONFIG_INVALID');
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('saveConfigForSettings clears state.engine pointing at deleted or disabled custom channels and keeps still-enabled ones', () => {
+  const f = tempFiles();
+  try {
+    let saved = 0;
+    const cfgA = {
+      ...makeCfg(),
+      customChannels: [
+        customChannel({ id: 'custom-anth', name: '自定义 A' }),
+        customChannel({ id: 'custom-oa', name: '自定义 B', protocol: 'openai', model: 'oa-model', searchReserveTokens: 0 }),
+      ],
+    };
+    writeConfig(cfgA, f.budgetFile);
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      onConfigSaved: () => { saved += 1; },
+      runOfficial: async () => { throw new Error('must not run'); },
+      runHarness: async () => { throw new Error('must not run'); },
+    });
+    service.start();
+    service.setEngine('custom-anth');
+    assert.equal(readState(f.stateFile).engine, 'custom-anth');
+
+    // 1) 渠道仍启用（仅改名）：state.engine 保留。
+    const kept = {
+      ...makeCfg(),
+      customChannels: [
+        customChannel({ id: 'custom-anth', name: '改名后的 A' }),
+        customChannel({ id: 'custom-oa', name: '自定义 B', protocol: 'openai', model: 'oa-model', searchReserveTokens: 0 }),
+      ],
+    };
+    let res = service.saveConfigForSettings({ config: kept });
+    assert.equal(res.ok, true);
+    assert.equal(saved, 1);
+    assert.equal(res.config.customChannels[0].name, '改名后的 A');
+    assert.equal(readState(f.stateFile).engine, 'custom-anth');
+    const snapKept = service.stateSnapshot();
+    assert.equal(snapKept.state.engine, 'custom-anth');
+    assert.equal(snapKept.configSummary.channels.find((c) => c.id === 'custom-anth').name, '改名后的 A');
+
+    // 2) 当前渠道被停用、defaultEngine 指向另一个启用自定义渠道：state.engine 置 null，回落 defaultEngine。
+    const disabledCfg = {
+      ...makeCfg({ defaultEngine: 'custom-oa' }),
+      customChannels: [
+        customChannel({ id: 'custom-anth', name: '自定义 A', enabled: false }),
+        customChannel({ id: 'custom-oa', name: '自定义 B', protocol: 'openai', model: 'oa-model', searchReserveTokens: 0 }),
+      ],
+    };
+    res = service.saveConfigForSettings({ config: disabledCfg });
+    assert.equal(res.ok, true);
+    assert.equal(saved, 2);
+    assert.equal(readState(f.stateFile).engine, null);
+    assert.equal(service.stateSnapshot().state.engine, 'custom-oa');
+    service.setEngine('custom-oa');
+    assert.equal(readState(f.stateFile).engine, 'custom-oa');
+
+    // 3) 配置校验失败时不清理 state.engine。
+    const bad = service.saveConfigForSettings({ config: { ...makeCfg({ defaultEngine: 'custom-missing' }), customChannels: [] } });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.error.code, 'CONFIG_INVALID');
+    assert.equal(saved, 2);
+    assert.equal(readState(f.stateFile).engine, 'custom-oa');
+
+    // 4) 删除渠道（defaultEngine 回到 official）：state.engine 置 null，回落 official。
+    const removedCfg = { ...makeCfg({ defaultEngine: 'official' }), customChannels: [] };
+    res = service.saveConfigForSettings({ config: removedCfg });
+    assert.equal(res.ok, true);
+    assert.equal(saved, 3);
+    assert.equal(readState(f.stateFile).engine, null);
+    const snapRemoved = service.stateSnapshot();
+    assert.equal(snapRemoved.state.engine, 'official');
+    assert.deepEqual(snapRemoved.configSummary.channels.map((c) => c.id), ['official', 'harness']);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('setReaderFont validates 13-24, persists, and is exposed in state snapshot and messages', () => {
+  const f = tempFiles();
+  try {
+    writeConfig(makeCfg(), f.budgetFile);
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => { throw new Error('must not call'); },
+      runHarness: async () => { throw new Error('must not call'); },
+    });
+    service.start();
+    assert.equal(service.stateSnapshot().state.readerFontSize, 16);
+    const events = [];
+    service.handleMessage({ type: 'set-reader-font', fontSize: 18 }, (e) => events.push(e));
+    assert.equal(events.at(-1).type, 'state');
+    assert.equal(events.at(-1).state.readerFontSize, 18);
+    assert.equal(readState(f.stateFile).readerFontSize, 18);
+    assert.equal(service.stateSnapshot().state.readerFontSize, 18);
+    service.handleMessage({ type: 'get-state' }, (e) => events.push(e));
+    assert.equal(events.at(-1).state.readerFontSize, 18);
+    assert.equal(service.setReaderFont(24).state.readerFontSize, 24);
+    assert.equal(readState(f.stateFile).readerFontSize, 24);
+    for (const bad of [12, 25, 0, 16.5, '18', null, undefined]) {
+      const c = collect();
+      service.handleMessage({ type: 'set-reader-font', fontSize: bad }, c.emit);
+      assert.equal(c.events.length, 1);
+      assert.equal(c.events[0].type, 'error');
+      assert.equal(c.events[0].code, 'INVALID_READER_FONT');
+      assert.ok(c.events[0].message.includes('阅读字号'));
+      assert.equal(readState(f.stateFile).readerFontSize, 24);
+    }
+    assert.throws(() => service.setReaderFont(12), (e) => e.code === 'INVALID_READER_FONT');
+    assert.throws(() => service.setReaderFont('20'), (e) => e.code === 'INVALID_READER_FONT');
+    assert.equal(service.stateSnapshot().state.readerFontSize, 24);
+    assert.equal(readState(f.stateFile).readerFontSize, 24);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('short-word text ask: official keeps original word, broad query, knowledge fallback and audit counts only', async () => {
+  const f = tempFiles();
+  try {
+    const cfg = makeCfg();
+    writeConfig(cfg, f.budgetFile);
+    const calls = [];
+    let harnessCalls = 0;
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async (args) => {
+        calls.push(args);
+        if (args.text === '视频') {
+          return { answer: '视频是动态影像。', sources: [{ url: 'https://a.example/1', title: 'A' }], usage: { inputTokens: 90, outputTokens: 20, searchRequests: 1, missing: false } };
+        }
+        return {
+          answer: '未找到联网来源，猫是常见宠物。',
+          sources: [],
+          usage: { inputTokens: 120, outputTokens: 30, searchRequests: 0, missing: false },
+          knowledgeFallback: true,
+        };
+      },
+      runHarness: async () => { harnessCalls += 1; throw new Error('harness must not run'); },
+    });
+    service.start();
+    const c = collect();
+    await service.ask({ id: 'sw1', text: ' 猫 ', direction: 'text' }, c.emit);
+    assert.equal(calls.length, 1);
+    assert.equal(harnessCalls, 0);
+    assert.equal(calls[0].text, '猫');
+    assert.equal(calls[0].image, null);
+    assert.equal(calls[0].shortWord, true);
+    assert.deepEqual(c.events.map((e) => e.type), ['status', 'delta', 'done']);
+    const done = c.events.at(-1);
+    assert.equal(done.query, buildBroadQuery('猫'));
+    assert.equal(done.query, '猫 是什么 什么意思 含义 用途 怎么做 怎么用 相关介绍');
+    assert.equal(done.knowledgeFallback, true);
+    assert.deepEqual(done.sources, []);
+    assert.equal(done.inputKind, 'text');
+    assert.equal(done.direction, 'text');
+    const plainEstimate = estimateCost(cfg, 'official', '猫').estimated;
+    assert.equal(done.cost.estimated, estimateCost(cfg, 'official', buildShortPromptText('猫')).estimated);
+    assert.ok(done.cost.estimated > plainEstimate);
+    const audit = readFileSync(f.auditFile, 'utf8');
+    const entry = JSON.parse(audit.trim().split('\n').at(-1));
+    assert.equal(entry.outcome, 'done');
+    assert.equal(entry.textChars, 1);
+    assert.equal(entry.queryChars, Array.from(buildBroadQuery('猫')).length);
+    assert.equal(entry.sourceCount, 0);
+    assert.equal(entry.knowledgeFallback, undefined);
+    for (const key of ['text', 'query', 'answer', 'shortWord']) assert.equal(key in entry, false, key);
+    assert.equal(audit.includes('猫'), false);
+    assert.equal(audit.includes('是什么 什么意思'), false);
+
+    // 有来源时正常标记为非兜底，来源事件照常发送。
+    const c2 = collect();
+    await service.ask({ id: 'sw2', text: '视频', direction: 'text' }, c2.emit);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].text, '视频');
+    assert.equal(calls[1].shortWord, true);
+    assert.deepEqual(c2.events.map((e) => e.type), ['status', 'sources', 'delta', 'done']);
+    const done2 = c2.events.at(-1);
+    assert.equal(done2.knowledgeFallback, false);
+    assert.equal(done2.sources.length, 1);
+    assert.equal(done2.query, buildBroadQuery('视频'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('short-word preflight uses context-augmented text; budget/price/channel errors still fail normally', async () => {
+  const f = tempFiles();
+  try {
+    const baseCfg = makeCfg();
+    const plain = estimateCost(baseCfg, 'official', '猫').estimated;
+    const augmented = estimateCost(baseCfg, 'official', buildShortPromptText('猫')).estimated;
+    assert.ok(augmented > plain, `expected augmented ${augmented} > plain ${plain}`);
+    const mid = (plain + augmented) / 2;
+    writeConfig(makeCfg({ maxCostPerSearch: mid }), f.budgetFile);
+    let calls = 0;
+    let mode = 'ok';
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => {
+        calls += 1;
+        if (mode === 'fail') throw new AppError('OFFICIAL_SEARCH_FAILED', 'DeepSeek 官方接口联网搜索失败：network down');
+        if (mode === 'abort') throw new AppError('ABORTED', '已停止本次解答。');
+        return { answer: '未找到联网来源，猫是常见宠物。', sources: [], usage: { inputTokens: 120, outputTokens: 30, searchRequests: 0, missing: false }, knowledgeFallback: true };
+      },
+      runHarness: async () => { calls += 1; throw new Error('harness must not run'); },
+    });
+    service.start();
+
+    // 预算预检按补语境后的文本估算：只够原短词的预算也会被拒。
+    const c1 = collect();
+    await service.ask({ id: 'b1', text: '猫', direction: 'text' }, c1.emit);
+    assert.equal(calls, 0);
+    assert.deepEqual(c1.events.map((e) => e.type), ['error']);
+    const err = c1.events[0];
+    assert.equal(err.code, 'BUDGET_EXCEEDED');
+    assert.equal(err.retryable, false);
+    assert.equal(err.canSwitchEngine, false);
+    assert.equal(err.detail.estimated, augmented);
+    assert.equal(err.detail.limit, mid);
+    assert.equal(err.detail.engine, 'official');
+    assert.ok(plain < mid && mid < augmented);
+
+    // 未配置价格：仍正常报 PRICE_MISSING，不发请求。
+    writeConfig(makeCfg({ official: { inputPricePerMillion: null, outputPricePerMillion: null } }), f.budgetFile);
+    const c2 = collect();
+    await service.ask({ id: 'b2', text: '猫', direction: 'text' }, c2.emit);
+    assert.equal(calls, 0);
+    assert.equal(c2.events[0].code, 'PRICE_MISSING');
+    assert.ok(c2.events[0].message.includes('设置'));
+
+    // 恢复预算后：网络/搜索失败、中止、成功兜底均按原语义处理。
+    writeConfig(makeCfg(), f.budgetFile);
+    mode = 'fail';
+    const c3 = collect();
+    await service.ask({ id: 'b3', text: '猫', direction: 'text' }, c3.emit);
+    assert.equal(calls, 1);
+    assert.deepEqual(c3.events.map((e) => e.type), ['status', 'error']);
+    assert.equal(c3.events[1].code, 'OFFICIAL_SEARCH_FAILED');
+    assert.equal(c3.events[1].retryable, true);
+    assert.equal(c3.events[1].canSwitchEngine, true);
+
+    mode = 'abort';
+    const c4 = collect();
+    await service.ask({ id: 'b4', text: '猫', direction: 'text' }, c4.emit);
+    assert.equal(calls, 2);
+    const abortErr = c4.events.find((e) => e.type === 'error');
+    assert.equal(abortErr.code, 'ABORTED');
+    assert.equal(abortErr.retryable, false);
+    assert.equal(abortErr.canSwitchEngine, false);
+
+    mode = 'ok';
+    const c5 = collect();
+    await service.ask({ id: 'b5', text: '猫', direction: 'text' }, c5.emit);
+    assert.equal(calls, 3);
+    assert.equal(c5.events.at(-1).type, 'done');
+    assert.equal(c5.events.at(-1).knowledgeFallback, true);
+
+    const audit = readFileSync(f.auditFile, 'utf8');
+    assert.equal(audit.includes('猫'), false);
+    const errorEntries = audit.trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.outcome === 'error');
+    assert.deepEqual(errorEntries.map((e) => e.errorCode), ['BUDGET_EXCEEDED', 'PRICE_MISSING', 'OFFICIAL_SEARCH_FAILED', 'ABORTED']);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('short-word optimization applies only to the text path; auto image and image direction stay strict', async () => {
+  const f = tempFiles();
+  try {
+    writeConfig(makeCfg(), f.budgetFile);
+    const calls = [];
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async (args) => {
+        calls.push(args);
+        return { answer: '答案', sources: [{ url: 'https://a.example/1', title: 'A' }], usage: { inputTokens: 10, outputTokens: 5, searchRequests: 1, missing: false } };
+      },
+      runHarness: async () => { throw new Error('harness must not run'); },
+    });
+    service.start();
+    const img = { mimeType: 'image/jpeg', data: JPEG_B64 };
+
+    // 综合 + 图 + 无意义短字（口十）→ 仍走图像搜索，不触发短词优化。
+    const c1 = collect();
+    await service.ask({ id: 'r1', text: '口十', image: img, direction: 'auto' }, c1.emit);
+    assert.equal(calls.at(-1).text, '');
+    assert.equal(calls.at(-1).image.data, JPEG_B64);
+    assert.equal(calls.at(-1).shortWord, false);
+    assert.equal(c1.events.at(-1).inputKind, 'image');
+    assert.equal(c1.events.at(-1).knowledgeFallback, false);
+    assert.equal(c1.events.at(-1).query, '');
+    assert.deepEqual(c1.events.map((e) => e.type), ['status', 'sources', 'delta', 'done']);
+
+    // 图像方向 + 短词 → 只发图，不触发短词优化。
+    const c2 = collect();
+    await service.ask({ id: 'r2', text: '猫', image: img, direction: 'image' }, c2.emit);
+    assert.equal(calls.at(-1).text, '');
+    assert.equal(calls.at(-1).image.data, JPEG_B64);
+    assert.equal(calls.at(-1).shortWord, false);
+    assert.equal(c2.events.at(-1).inputKind, 'image');
+    assert.equal(c2.events.at(-1).knowledgeFallback, false);
+
+    // 综合 + 图 + 有含义短词（视频）→ 判为文字解答，触发短词优化。
+    const c3 = collect();
+    await service.ask({ id: 'r3', text: '视频', image: img, direction: 'auto' }, c3.emit);
+    assert.equal(calls.at(-1).image, null);
+    assert.equal(calls.at(-1).text, '视频');
+    assert.equal(calls.at(-1).shortWord, true);
+    assert.equal(c3.events.at(-1).inputKind, 'text');
+    assert.equal(c3.events.at(-1).query, buildBroadQuery('视频'));
+
+    // 文字方向 + 短词（带图也忽略图）→ 短词优化。
+    const c4 = collect();
+    await service.ask({ id: 'r4', text: '猫', image: img, direction: 'text' }, c4.emit);
+    assert.equal(calls.at(-1).image, null);
+    assert.equal(calls.at(-1).text, '猫');
+    assert.equal(calls.at(-1).shortWord, true);
+    assert.equal(c4.events.at(-1).query, buildBroadQuery('猫'));
+
+    // 非短词（>2 有效字符）→ 不触发，query 仍走 extractQuery。
+    const c5 = collect();
+    await service.ask({ id: 'r5', text: '视频号', direction: 'text' }, c5.emit);
+    assert.equal(calls.at(-1).text, '视频号');
+    assert.equal(calls.at(-1).shortWord, false);
+    assert.equal(c5.events.at(-1).query, extractQuery('视频号'));
+
+    // 无图综合 + 短词 → 判为文字解答，触发短词优化。
+    const c6 = collect();
+    await service.ask({ id: 'r6', text: '猫', direction: 'auto' }, c6.emit);
+    assert.equal(calls.at(-1).text, '猫');
+    assert.equal(calls.at(-1).image, null);
+    assert.equal(calls.at(-1).shortWord, true);
+    assert.equal(c6.events.at(-1).query, buildBroadQuery('猫'));
+
+    // 文件读取/纯数字短词同样按文字路径触发；404 也是短词。
+    const c7 = collect();
+    await service.ask({ id: 'r7', text: '404', direction: 'text' }, c7.emit);
+    assert.equal(calls.at(-1).text, '404');
+    assert.equal(calls.at(-1).shortWord, true);
+    assert.equal(c7.events.at(-1).query, buildBroadQuery('404'));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test('short-word harness ask: broad query passed once; no sources yields knowledgeFallback without empty sources event', async () => {
+  const f = tempFiles();
+  try {
+    const cfg = makeCfg();
+    writeConfig(cfg, f.budgetFile);
+    const harnessCalls = [];
+    let officialCalls = 0;
+    const service = createService({
+      ctx: makeCtx(), budgetFile: f.budgetFile, stateFile: f.stateFile, auditFile: f.auditFile,
+      runOfficial: async () => { officialCalls += 1; throw new Error('official must not run'); },
+      runHarness: async (args) => {
+        harnessCalls.push(args);
+        if (args.text === '视频') {
+          args.onSources([{ url: 'https://a.example/1', title: 'A' }]);
+          args.onDelta('视频是动态影像。');
+          return { answer: '视频是动态影像。', sources: [{ url: 'https://a.example/1', title: 'A' }], usage: { inputTokens: 60, outputTokens: 12, searchRequests: 1, missing: false }, query: args.query };
+        }
+        args.onDelta('未找到联网来源，AI 通常指人工智能。');
+        return { answer: '未找到联网来源，AI 通常指人工智能。', sources: [], usage: { inputTokens: 50, outputTokens: 10, searchRequests: 1, missing: false }, query: args.query, knowledgeFallback: true };
+      },
+      resolveReasoning: async () => ({ effort: 'off', confirmRequired: false }),
+    });
+    service.start();
+    service.setEngine('harness');
+    const c = collect();
+    await service.ask({ id: 'h1', text: 'AI', direction: 'text' }, c.emit);
+    assert.equal(officialCalls, 0);
+    assert.equal(harnessCalls.length, 1);
+    const args = harnessCalls[0];
+    assert.equal(args.text, 'AI');
+    assert.equal(args.query, buildBroadQuery('AI'));
+    assert.equal(args.query, 'AI 是什么 常见含义 原因 用途 相关介绍');
+    assert.equal(args.shortWord, true);
+    assert.equal(args.image, null);
+    assert.equal(args.provider, 'deepseek-account');
+    assert.equal(args.model, 'deepseek-flash');
+    assert.equal(args.reasoningEffort, 'off');
+    assert.equal(args.maxTokens, cfg.maxAnswerTokens);
+    assert.deepEqual(c.events.map((e) => e.type), ['status', 'delta', 'done']);
+    const done = c.events.at(-1);
+    assert.equal(done.engine, 'harness');
+    assert.equal(done.knowledgeFallback, true);
+    assert.deepEqual(done.sources, []);
+    assert.equal(done.query, buildBroadQuery('AI'));
+    assert.equal(done.cost.searchRequests, 1);
+    assert.equal(done.usage.inputTokens, 50);
+    assert.equal(done.usage.outputTokens, 10);
+    const audit = readFileSync(f.auditFile, 'utf8');
+    const entry = JSON.parse(audit.trim().split('\n').at(-1));
+    assert.equal(entry.outcome, 'done');
+    assert.equal(entry.textChars, 2);
+    assert.equal(entry.queryChars, Array.from(buildBroadQuery('AI')).length);
+    assert.equal(entry.sourceCount, 0);
+    for (const key of ['text', 'query', 'answer', 'shortWord']) assert.equal(key in entry, false, key);
+    assert.equal(audit.includes('AI'), false);
+    assert.equal(audit.includes('人工智能'), false);
+
+    // 有来源：正常路径，knowledgeFallback false，来源事件只发一次。
+    const c2 = collect();
+    await service.ask({ id: 'h2', text: '视频', direction: 'text' }, c2.emit);
+    assert.equal(harnessCalls.length, 2);
+    const args2 = harnessCalls[1];
+    assert.equal(args2.text, '视频');
+    assert.equal(args2.query, buildBroadQuery('视频'));
+    assert.equal(args2.shortWord, true);
+    assert.deepEqual(c2.events.map((e) => e.type), ['status', 'sources', 'delta', 'done']);
+    const done2 = c2.events.at(-1);
+    assert.equal(done2.knowledgeFallback, false);
+    assert.equal(done2.sources.length, 1);
+    assert.equal(done2.query, buildBroadQuery('视频'));
+    const audit2 = readFileSync(f.auditFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(audit2.at(-1).sourceCount, 1);
+    assert.equal(audit2.at(-1).queryChars, Array.from(buildBroadQuery('视频')).length);
   } finally {
     f.cleanup();
   }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultConfig } from '../src/config.js';
+import { defaultConfig, harnessSystemPrompt, HARNESS_NO_SOURCE_NOTE } from '../src/config.js';
 import { resolveHarnessReasoning, runHarnessSearch, harnessEndpoint, deepseekSearchEndpoint, parseImageAnalysis } from '../src/harness.js';
 
 function cfg() {
@@ -558,5 +558,220 @@ test('Harness image mode marks usage missing when either call lacks usage', asyn
     assert.equal(result.usage.searchRequests, 1);
   } finally {
     if (oldKey === undefined) delete process.env[c.harness.apiKeyEnv]; else process.env[c.harness.apiKeyEnv] = oldKey;
+  }
+});
+
+test('runHarnessSearch shortWord keeps going without sources: one search, one model call, knowledge fallback', async () => {
+  const c = cfg();
+  const events = [];
+  let searchCalls = 0;
+  let streamCalls = 0;
+  let searchArgs;
+  let streamOptions;
+  const ctx = {
+    web: {
+      searchReady: async () => true,
+      search: async (args) => {
+        searchCalls += 1;
+        searchArgs = args;
+        return { sources: [] };
+      },
+    },
+    llm: {
+      stream: (options) => {
+        streamCalls += 1;
+        streamOptions = options;
+        return (async function* () {
+          yield { type: 'block-start', block: { type: 'text' } };
+          yield { type: 'text-delta', text: '未找到联网来源，' };
+          yield { type: 'text-delta', text: '猫是常见宠物。' };
+          yield { type: 'usage', usage: { inputTokens: 50, outputTokens: 10 } };
+          yield { type: 'finish', reason: 'stop' };
+        })();
+      },
+    },
+  };
+  const broad = '猫 是什么 什么意思 含义 用途 怎么做 怎么用 相关介绍';
+  const result = await runHarnessSearch({
+    ctx, config: c, text: '猫', query: broad, provider: 'deepseek-account', model: 'deepseek-flash',
+    reasoningEffort: 'off', maxTokens: 600, shortWord: true,
+    onSources: (s) => events.push(['sources', s]),
+    onDelta: (d) => events.push(['delta', d]),
+  });
+  // 不增加调用次数：一次搜索 + 一次模型回答
+  assert.equal(searchCalls, 1);
+  assert.equal(searchArgs.query, broad);
+  assert.equal(streamCalls, 1);
+  assert.equal(result.answer, '未找到联网来源，猫是常见宠物。');
+  assert.deepEqual(result.sources, []);
+  assert.equal(result.knowledgeFallback, true);
+  assert.equal(result.usage.searchRequests, 1);
+  assert.equal(result.usage.missing, false);
+  assert.equal(result.finishReason, 'stop');
+  // 无来源时不发 sources 事件，界面不会出现空来源卡片
+  assert.equal(events.filter((e) => e[0] === 'sources').length, 0);
+  assert.deepEqual(events.filter((e) => e[0] === 'delta').map((e) => e[1]), ['未找到联网来源，', '猫是常见宠物。']);
+
+  const prompt = streamOptions.messages[0].content[0].text;
+  assert.ok(prompt.includes('屏幕识别文字'));
+  assert.ok(prompt.includes('猫'));
+  assert.ok(prompt.includes('短词语境说明：'));
+  assert.ok(prompt.includes('歧义'));
+  assert.ok(prompt.includes('（无可用来源）'));
+  assert.ok(prompt.includes(HARNESS_NO_SOURCE_NOTE));
+  assert.ok(prompt.includes('未找到联网来源'));
+  assert.ok(prompt.includes('不要编造引用或来源编号'));
+  assert.equal(streamOptions.system, harnessSystemPrompt({ noSources: true }));
+  assert.ok(streamOptions.system.includes('未找到联网来源'));
+  assert.ok(streamOptions.system.includes('不要编造引用或来源编号'));
+});
+
+test('runHarnessSearch shortWord with sources uses the normal sourced answer path', async () => {
+  const c = cfg();
+  const events = [];
+  let searchArgs;
+  let streamOptions;
+  const ctx = {
+    web: {
+      searchReady: async () => true,
+      search: async (args) => {
+        searchArgs = args;
+        return { sources: [{ url: 'https://a.example/1', title: 'A', snippet: '视频相关摘要' }] };
+      },
+    },
+    llm: {
+      stream: (options) => {
+        streamOptions = options;
+        return (async function* () {
+          yield { type: 'text-delta', text: '视频指动态影像内容。' };
+          yield { type: 'usage', usage: { inputTokens: 80, outputTokens: 12 } };
+          yield { type: 'finish', reason: 'stop' };
+        })();
+      },
+    },
+  };
+  const broad = '视频 是什么 什么意思 含义 用途 怎么做 怎么用 相关介绍';
+  const result = await runHarnessSearch({
+    ctx, config: c, text: '视频', query: broad, provider: 'deepseek-account', model: 'deepseek-flash',
+    reasoningEffort: 'off', maxTokens: 600, shortWord: true,
+    onSources: (s) => events.push(['sources', s]),
+    onDelta: (d) => events.push(['delta', d]),
+  });
+  assert.equal(searchArgs.query, broad);
+  assert.equal(result.answer, '视频指动态影像内容。');
+  assert.equal(result.sources.length, 1);
+  assert.equal(result.sources[0].url, 'https://a.example/1');
+  assert.equal(result.knowledgeFallback, undefined);
+  assert.deepEqual(events.map((e) => e[0]), ['sources', 'delta']);
+  const prompt = streamOptions.messages[0].content[0].text;
+  assert.ok(prompt.includes('短词语境说明：'));
+  assert.ok(prompt.includes('https://a.example/1'));
+  assert.ok(prompt.includes('视频相关摘要'));
+  // 有来源时使用普通系统提示词，不追加无来源兜底说明
+  assert.equal(prompt.includes(HARNESS_NO_SOURCE_NOTE), false);
+  assert.equal(streamOptions.system, harnessSystemPrompt());
+  assert.equal(streamOptions.system.includes('没有检索到可用来源'), false);
+});
+
+test('runHarnessSearch still requires sources outside the short-word text path', async () => {
+  const c = cfg();
+  let streamCalls = 0;
+  // 非短词文字：空来源仍失败，且不调用模型（不增加调用次数）
+  await assert.rejects(runHarnessSearch({
+    ctx: {
+      web: { searchReady: async () => true, search: async () => ({ sources: [] }) },
+      llm: { stream: () => { streamCalls += 1; return (async function* () {})(); } },
+    },
+    config: c, text: '如何安装这个软件并完成登录？', query: '如何安装这个软件并完成登录', provider: 'p', model: 'm', maxTokens: 10,
+  }), (e) => e.code === 'HARNESS_SEARCH_FAILED');
+  assert.equal(streamCalls, 0);
+
+  // 图像模式：即使 shortWord=true 也严格来源；空来源时只做了图像分析，不再调用回答模型
+  c.harness.model = 'vision-model';
+  const imageStreamCalls = [];
+  const events = [];
+  await assert.rejects(runHarnessSearch({
+    ctx: {
+      get(name) {
+        if (name === 'attachments') {
+          return { admitPromptContent: async (blocks) => [{ type: 'image', attachment: { digest: 'sha256:abc' } }, { type: 'text', text: blocks[1].text }] };
+        }
+        return undefined;
+      },
+      web: { searchReady: async () => true, search: async () => ({ sources: [] }) },
+      llm: {
+        resolveModelInfo: async () => ({ inputModalities: ['text', 'image'], reasoning: { efforts: ['off'] } }),
+        stream: (options) => {
+          imageStreamCalls.push(options);
+          return (async function* () {
+            yield { type: 'text-delta', text: '{"description":"一只黑猫在跑","query":"黑猫 跑步"}' };
+            yield { type: 'usage', usage: { inputTokens: 30, outputTokens: 8 } };
+            yield { type: 'finish', reason: 'stop' };
+          })();
+        },
+      },
+    },
+    config: c, text: '', query: '', image: IMAGE, shortWord: true,
+    provider: 'deepseek-account', model: 'fallback-model', reasoningEffort: 'off', maxTokens: 600,
+    onSources: (s) => events.push(['sources', s]),
+  }), (e) => e.code === 'HARNESS_SEARCH_FAILED');
+  assert.equal(imageStreamCalls.length, 1);
+  assert.equal(imageStreamCalls[0].sessionId, 'dsh-screen-ask-image');
+  assert.equal(events.length, 0);
+});
+
+test('runHarnessSearch direct API mode shortWord without sources sends knowledge-fallback prompts', async () => {
+  const c = cfg();
+  c.harness.baseUrl = 'https://llm.example/v1/';
+  c.harness.model = 'my-model';
+  c.harness.apiKeyEnv = 'MY_DIRECT_SHORT_KEY';
+  const oldKey = process.env.MY_DIRECT_SHORT_KEY;
+  delete process.env.MY_DIRECT_SHORT_KEY;
+  try {
+    const events = [];
+    let seen;
+    let searchCalls = 0;
+    const ctx = {
+      web: { searchReady: async () => true, search: async () => { searchCalls += 1; return { sources: [] }; } },
+      llm: { stream: () => { throw new Error('llm.stream must not be called in direct mode'); } },
+      get(name) {
+        if (name === 'credentials') return { resolve: async () => ({ value: 'key-from-cred', source: 'stored' }) };
+        return undefined;
+      },
+    };
+    const result = await runHarnessSearch({
+      ctx, config: c, text: 'AI', query: 'AI 是什么 常见含义 原因 用途 相关介绍', shortWord: true,
+      provider: 'p', model: 'ignored-model', maxTokens: 600,
+      credentialRef: (k) => 'REF:' + k,
+      fetchImpl: async (url, init) => {
+        seen = { url, init, body: JSON.parse(init.body) };
+        return {
+          ok: true, status: 200,
+          json: async () => ({ choices: [{ message: { content: '未找到联网来源，AI 通常指人工智能。' } }], usage: { prompt_tokens: 100, completion_tokens: 20 } }),
+        };
+      },
+      onSources: (s) => events.push(['sources', s]),
+      onDelta: (d) => events.push(['delta', d]),
+    });
+    assert.equal(searchCalls, 1);
+    assert.equal(seen.url, 'https://llm.example/v1/chat/completions');
+    assert.equal(seen.body.messages[0].role, 'system');
+    assert.equal(seen.body.messages[0].content, harnessSystemPrompt({ noSources: true }));
+    assert.ok(seen.body.messages[0].content.includes('未找到联网来源'));
+    assert.ok(seen.body.messages[0].content.includes('不要编造引用或来源编号'));
+    const userPrompt = seen.body.messages[1].content;
+    assert.ok(userPrompt.includes('短词语境说明：'));
+    assert.ok(userPrompt.includes('（无可用来源）'));
+    assert.ok(userPrompt.includes(HARNESS_NO_SOURCE_NOTE));
+    assert.ok(userPrompt.includes('歧义'));
+    assert.equal(result.answer, '未找到联网来源，AI 通常指人工智能。');
+    assert.deepEqual(result.sources, []);
+    assert.equal(result.knowledgeFallback, true);
+    assert.equal(result.usage.searchRequests, 1);
+    assert.equal(result.finishReason, 'stop');
+    assert.deepEqual(events.map((e) => e[0]), ['delta']);
+    assert.equal(events[0][1], '未找到联网来源，AI 通常指人工智能。');
+  } finally {
+    if (oldKey === undefined) delete process.env.MY_DIRECT_SHORT_KEY; else process.env.MY_DIRECT_SHORT_KEY = oldKey;
   }
 });

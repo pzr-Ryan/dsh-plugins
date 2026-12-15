@@ -1,6 +1,10 @@
 /**
  * DeepSeek Harness 渠道：先用 ctx.web.search 联网取来源，再用一次 ctx.llm.stream 基于来源生成答案。
  * 使用 DSH 当前默认模型；推理档尽量设为 off/最低档，最低档仍高于 low 时由调用方先请用户确认。
+ *
+ * 本文件同时承载自定义 OpenAI 兼容渠道的通用执行路径：runHarnessSearch 支持注入
+ * envOnly / searchAccountFallback:false / label / errorCode / unavailableCode / errorMeta /
+ * endpoint / apiKeyEnv / channelModel / missingModelMessage。内置默认值逐字保持原有行为与文案。
  */
 import { randomUUID } from 'node:crypto';
 import { AppError } from './errors.js';
@@ -13,6 +17,11 @@ import { officialBaseUrl } from './official.js';
 const LOW_EFFORTS = new Set(['off', 'none', 'minimal', 'low']);
 const EFFORT_RANK = { off: 0, none: 0, minimal: 1, low: 2, medium: 3, high: 4 };
 
+export const DEFAULT_HARNESS_LABEL = 'DeepSeek Harness';
+export const HARNESS_ERROR_CODE = 'HARNESS_SEARCH_FAILED';
+export const HARNESS_UNAVAILABLE_CODE = 'HARNESS_SEARCH_UNAVAILABLE';
+const DEFAULT_CREDENTIAL_HINT = 'DSH 凭据或 API Key 环境变量';
+
 const IMAGE_ANALYZE_SYSTEM = '你是屏幕截图分析助手。请理解截图内容，判断用户想查询或解答的问题，并输出用于联网搜索的关键词和截图内容描述。只输出一个 JSON 对象，格式为 {"description":"对截图内容的简洁中文描述","query":"用于联网搜索的中文查询，不超过120字"}，不要输出其他文字或代码块标记。';
 const IMAGE_ANALYZE_USER = '请分析这张屏幕截图，给出截图内容描述和用于联网搜索的查询。如果截图中有文字或问题，请据此提炼查询；如果是人物、物体、场景或图表，请给出便于搜索识别的名称或描述。';
 
@@ -24,9 +33,28 @@ export function harnessEndpoint(config) {
   return /\/chat\/completions$/.test(normalized) ? normalized : normalized + '/chat/completions';
 }
 
-async function resolveHarnessApiKey(ctx, config, credentialRefFactory) {
-  const envName = typeof config?.harness?.apiKeyEnv === 'string' && config.harness.apiKeyEnv.trim() !== ''
-    ? config.harness.apiKeyEnv.trim() : 'DEEPSEEK_API_KEY';
+/** 合并错误 detail：内置（errorMeta 为空且无额外字段）时返回 undefined，文案与结构保持不变。 */
+function withDetail(meta, extra) {
+  if (!meta && !extra) return undefined;
+  return { ...(meta && typeof meta === 'object' ? meta : {}), ...(extra && typeof extra === 'object' ? extra : {}) };
+}
+
+/**
+ * 解析模型接口密钥：内置默认先 DSH credentials 再环境变量；
+ * envOnly=true 时只读 process.env[apiKeyEnv]，绝不读 credentials/deepseekAccount，apiKeyEnv 为空则不发鉴权。
+ */
+async function resolveHarnessApiKey(ctx, config, credentialRefFactory, options = {}) {
+  const explicitEnv = typeof options.apiKeyEnv === 'string';
+  if (options.envOnly) {
+    const name = explicitEnv ? options.apiKeyEnv.trim() : 'DEEPSEEK_API_KEY';
+    if (name === '') return undefined;
+    const envKey = (process.env[name] || '').trim();
+    return envKey || undefined;
+  }
+  const envName = (explicitEnv && options.apiKeyEnv.trim() !== '')
+    ? options.apiKeyEnv.trim()
+    : (typeof config?.harness?.apiKeyEnv === 'string' && config.harness.apiKeyEnv.trim() !== ''
+      ? config.harness.apiKeyEnv.trim() : 'DEEPSEEK_API_KEY');
   const credentials = typeof ctx.get === 'function' ? ctx.get('credentials', false) : ctx.credentials;
   if (credentials && typeof credentials.resolve === 'function') {
     try {
@@ -96,8 +124,19 @@ function addUsage(a, b) {
   };
 }
 
-async function callDirectChat({ endpoint, model, apiKey, messages, maxTokens, signal, fetchImpl }) {
+/**
+ * 调一次 OpenAI 兼容 /chat/completions。
+ * label / errorCode / credentialHint / errorMeta 仅用于自定义渠道复用；内置默认逐字保持原文案。
+ */
+async function callDirectChat({
+  endpoint, model, apiKey, messages, maxTokens, signal, fetchImpl,
+  label = DEFAULT_HARNESS_LABEL,
+  errorCode = HARNESS_ERROR_CODE,
+  credentialHint = DEFAULT_CREDENTIAL_HINT,
+  errorMeta,
+}) {
   if (signal?.aborted) throw abortError();
+  const fail = (message, extra) => new AppError(errorCode, message, withDetail(errorMeta, extra));
   let response;
   try {
     response = await fetchImpl(endpoint, {
@@ -119,54 +158,63 @@ async function callDirectChat({ endpoint, model, apiKey, messages, maxTokens, si
     });
   } catch (error) {
     if (isAbort(error, signal)) throw abortError();
-    throw new AppError('HARNESS_SEARCH_FAILED', '无法连接 DeepSeek Harness 模型接口，请检查 API 地址与网络或稍后重试。');
+    throw fail('无法连接 ' + label + ' 模型接口，请检查 API 地址与网络或稍后重试。');
   }
   if (!response.ok) {
     let detail = '';
     try { detail = directErrorDetail(await response.text()); } catch { /* ignore */ }
     if (response.status === 401 || response.status === 403) {
-      throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 模型接口鉴权失败（HTTP ' + response.status + '），请检查 DSH 凭据或 API Key 环境变量。', { status: response.status });
+      throw fail(label + ' 模型接口鉴权失败（HTTP ' + response.status + '），请检查 ' + credentialHint + '。', { status: response.status });
     }
     if (response.status === 429) {
-      throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 模型接口请求过于频繁或额度不足（HTTP 429），请稍后重试。', { status: response.status });
+      throw fail(label + ' 模型接口请求过于频繁或额度不足（HTTP 429），请稍后重试。', { status: response.status });
     }
-    throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 模型接口返回错误（HTTP ' + response.status + '）' + (detail ? '：' + detail : ''), { status: response.status });
+    throw fail(label + ' 模型接口返回错误（HTTP ' + response.status + '）' + (detail ? '：' + detail : ''), { status: response.status });
   }
   let payload;
   try { payload = await response.json(); } catch (error) {
     if (isAbort(error, signal)) throw abortError();
-    throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 模型接口返回了无法解析的响应。');
+    throw fail(label + ' 模型接口返回了无法解析的响应。');
   }
   if (signal?.aborted) throw abortError();
   return { content: extractChatContent(payload), rawUsage: payload?.usage };
 }
 
 /** 自定义 API 地址模式：联网来源仍由 ctx.web.search 取得，模型答案直接调用兼容 OpenAI 的模型接口。 */
-async function runDirectHarnessAnswer({ ctx, config, text, query, sources, image, description, signal, fetchImpl, credentialRef }) {
-  const endpoint = harnessEndpoint(config);
-  const model = typeof config?.harness?.model === 'string' ? config.harness.model.trim() : '';
-  if (endpoint === '' || model === '') {
-    throw new AppError('HARNESS_SEARCH_UNAVAILABLE', 'DeepSeek Harness 渠道已填写 API 地址，但未填写模型。请在 DSH 设置 → 识屏搜索 中补充。');
+async function runDirectHarnessAnswer({
+  ctx, config, text, query, sources, image, description, followUp, signal, fetchImpl, credentialRef,
+  endpoint, model, policy, shortWord = false, noSources = false,
+}) {
+  const configuredModel = typeof config?.harness?.model === 'string' ? config.harness.model.trim() : '';
+  const callModel = policy.requireConfiguredModel ? configuredModel : model;
+  if (endpoint === '' || callModel === '') {
+    throw new AppError(policy.unavailableCode, policy.missingModelMessage || (policy.label + ' 渠道已填写 API 地址，但未填写模型。请在 DSH 设置 → 识屏搜索 中补充。'), withDetail(policy.errorMeta));
   }
-  const apiKey = await resolveHarnessApiKey(ctx, config, credentialRef);
-  const content = image
+  const apiKey = await resolveHarnessApiKey(ctx, config, credentialRef, { envOnly: policy.envOnly, apiKeyEnv: policy.apiKeyEnv });
+  // 追问固定沿用首轮渠道并重新联网：不重传截图、不做图像分析，直接把追问上下文与本次新来源交给模型。
+  const follow = followUp && typeof followUp === 'object' ? followUp : null;
+  const content = image && !follow
     ? harnessImageUserPrompt(description, query, sources, config)
-    : harnessUserPrompt(text, query, sources, config);
+    : harnessUserPrompt(text, query, sources, config, { shortWord, noSources });
   const result = await callDirectChat({
     endpoint,
-    model,
+    model: callModel,
     apiKey,
     messages: [
-      { role: 'system', content: harnessSystemPrompt() },
+      { role: 'system', content: harnessSystemPrompt({ noSources }) },
       { role: 'user', content },
     ],
     maxTokens: config.maxAnswerTokens,
     signal,
     fetchImpl,
+    label: policy.label,
+    errorCode: policy.errorCode,
+    credentialHint: policy.credentialHint,
+    errorMeta: policy.errorMeta,
   });
   const answer = result.content.trim();
   if (answer === '') {
-    throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 模型未返回答案文本。');
+    throw new AppError(policy.errorCode, policy.label + ' 模型未返回答案文本。', withDetail(policy.errorMeta));
   }
   return { answer, usage: normalizeDirectUsage(result.rawUsage) };
 }
@@ -284,12 +332,14 @@ async function analyzeImageWithStream({ ctx, config, image, provider, model, rea
 }
 
 /** 自定义 API 地址模式：直接调用 OpenAI 兼容接口分析截图（image_url data URL）。 */
-async function analyzeImageDirect({ ctx, config, image, model, signal, fetchImpl, credentialRef }) {
-  const endpoint = harnessEndpoint(config);
+async function analyzeImageDirect({
+  ctx, config, image, model, signal, fetchImpl, credentialRef,
+  endpoint, policy,
+}) {
   if (endpoint === '' || !model) {
-    throw new AppError('HARNESS_SEARCH_UNAVAILABLE', 'DeepSeek Harness 渠道已填写 API 地址，但未填写模型。请在 DSH 设置 → 识屏搜索 中补充。');
+    throw new AppError(policy.unavailableCode, policy.missingModelMessage || (policy.label + ' 渠道已填写 API 地址，但未填写模型。请在 DSH 设置 → 识屏搜索 中补充。'), withDetail(policy.errorMeta));
   }
-  const apiKey = await resolveHarnessApiKey(ctx, config, credentialRef);
+  const apiKey = await resolveHarnessApiKey(ctx, config, credentialRef, { envOnly: policy.envOnly, apiKeyEnv: policy.apiKeyEnv });
   const result = await callDirectChat({
     endpoint,
     model,
@@ -307,9 +357,13 @@ async function analyzeImageDirect({ ctx, config, image, model, signal, fetchImpl
     maxTokens: IMAGE_QUERY_MAX_TOKENS,
     signal,
     fetchImpl,
+    label: policy.label,
+    errorCode: policy.errorCode,
+    credentialHint: policy.credentialHint,
+    errorMeta: policy.errorMeta,
   });
   if (result.content.trim() === '') {
-    throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 模型未返回图像分析结果。');
+    throw new AppError(policy.errorCode, policy.label + ' 模型未返回图像分析结果。', withDetail(policy.errorMeta));
   }
   return { text: result.content, usage: normalizeDirectUsage(result.rawUsage, 0) };
 }
@@ -351,6 +405,7 @@ async function resolveAccountService(ctx) {
  * DSH 后台调用旧版 deepseek-official 搜索时没有会话，只能退回 DEEPSEEK_API_KEY；
  * Key 失效会得到 401。此时改由已登录的 DeepSeek 账号调同源 Search API 取来源，
  * 仍在 Harness 渠道内，不切换渠道，也不影响 DSH 的全局搜索设置。
+ * 自定义渠道通过 searchAccountFallback:false / envOnly:true 禁用本兜底。
  * @returns {Promise<{sources:Array}|undefined>} 无账号凭据或响应无有效来源时返回 undefined。
  */
 async function searchWithDeepSeekAccount({ ctx, config, query, signal, fetchImpl }) {
@@ -462,40 +517,83 @@ function normalizeUsage(usage, fallbackSearchRequests) {
   };
 }
 
+function defaultPolicy(overrides = {}) {
+  const label = overrides.label || DEFAULT_HARNESS_LABEL;
+  return {
+    envOnly: false,
+    searchAccountFallback: true,
+    label,
+    errorCode: HARNESS_ERROR_CODE,
+    unavailableCode: HARNESS_UNAVAILABLE_CODE,
+    credentialHint: DEFAULT_CREDENTIAL_HINT,
+    errorMeta: undefined,
+    apiKeyEnv: undefined,
+    missingModelMessage: undefined,
+    requireConfiguredModel: true,
+    ...overrides,
+  };
+}
+
 /**
  * 执行一次 Harness 渠道搜索解答。
  * 传入 image 时：先让视觉模型分析截图得到查询与描述，再联网搜索，最后基于描述和来源生成答案。
+ *
+ * 可选（自定义 OpenAI 兼容渠道复用；缺省值保持内置行为逐字不变）：
+ * envOnly / searchAccountFallback / label / errorCode / unavailableCode / credentialHint / errorMeta /
+ * endpoint / apiKeyEnv / channelModel / missingModelMessage。
  * @returns {Promise<{answer:string,sources:Array,usage:object,finishReason?:string,query:string}>}
  */
 export async function runHarnessSearch({
   ctx, config, text, query, image, provider, model, reasoningEffort,
-  maxTokens, signal, onSources, onDelta, streamImpl, fetchImpl = globalThis.fetch, credentialRef,
+  maxTokens, signal, onSources, onDelta, streamImpl, fetchImpl = globalThis.fetch, credentialRef, shortWord = false, followUp,
+  envOnly = false, searchAccountFallback = true, label = DEFAULT_HARNESS_LABEL,
+  errorCode = HARNESS_ERROR_CODE, unavailableCode = HARNESS_UNAVAILABLE_CODE,
+  credentialHint = DEFAULT_CREDENTIAL_HINT, errorMeta, endpoint: endpointOption,
+  apiKeyEnv, channelModel, missingModelMessage,
 }) {
+  const policy = defaultPolicy({
+    envOnly, searchAccountFallback, label, errorCode, unavailableCode, credentialHint, errorMeta,
+    apiKeyEnv, missingModelMessage,
+    requireConfiguredModel: !(typeof channelModel === 'string' && channelModel.trim() !== ''),
+  });
+  const fail = (message, extra) => new AppError(errorCode, message, withDetail(errorMeta, extra));
+  const unavailable = (message, extra) => new AppError(unavailableCode, message, withDetail(errorMeta, extra));
   if (signal?.aborted) throw abortError();
-  if (!ctx.web || typeof ctx.web.search !== 'function') {
-    throw new AppError('HARNESS_SEARCH_UNAVAILABLE', 'DeepSeek Harness 联网搜索不可用：未配置 Web 搜索服务。');
+  if (!ctx?.web || typeof ctx.web.search !== 'function') {
+    throw unavailable(label + ' 联网搜索不可用：未配置 Web 搜索服务。');
   }
-  const directEndpoint = harnessEndpoint(config);
+  // 自定义渠道严格 env-only：配置了变量名但当前环境未设置时，直接报不可用，不尝试任何 DSH 凭据/账号回退。
+  if (envOnly && typeof apiKeyEnv === 'string' && apiKeyEnv.trim() !== '' && (process.env[apiKeyEnv.trim()] || '').trim() === '') {
+    throw unavailable(label + ' 已配置 API Key 环境变量「' + apiKeyEnv.trim() + '」，但当前环境未设置该变量，请设置后重试。', { apiKeyEnv: apiKeyEnv.trim() });
+  }
+  const directEndpoint = typeof endpointOption === 'string' ? endpointOption : harnessEndpoint(config);
   const direct = directEndpoint !== '';
   if (!direct && (!ctx.llm || typeof ctx.llm.stream !== 'function')) {
-    throw new AppError('HARNESS_SEARCH_UNAVAILABLE', 'DeepSeek Harness 模型服务不可用。');
+    throw unavailable(label + ' 模型服务不可用。');
   }
   if (typeof ctx.web.searchReady === 'function') {
     let ready = true;
     try { ready = await ctx.web.searchReady(provider); } catch { ready = true; }
     if (ready === false) {
-      throw new AppError('HARNESS_SEARCH_UNAVAILABLE', 'DeepSeek Harness 联网搜索不可用：Web 搜索服务未就绪。');
+      throw unavailable(label + ' 联网搜索不可用：Web 搜索服务未就绪。');
     }
   }
   if (signal?.aborted) throw abortError();
 
+  const follow = followUp && typeof followUp === 'object' ? followUp : null;
   let workingQuery = typeof query === 'string' ? query : '';
+  if (follow && typeof follow.question === 'string' && follow.question.trim() !== '') {
+    // 追问：检索词就是当前追问问题本身，按 fresh sources 重新联网搜索。
+    workingQuery = follow.question.trim();
+  }
   let analysis = null;
   let analysisUsage = null;
-  const harnessModel = (typeof config?.harness?.model === 'string' && config.harness.model.trim() !== '') ? config.harness.model.trim() : model;
-  if (image) {
+  const harnessModel = (typeof channelModel === 'string' && channelModel.trim() !== '')
+    ? channelModel.trim()
+    : ((typeof config?.harness?.model === 'string' && config.harness.model.trim() !== '') ? config.harness.model.trim() : model);
+  if (image && !follow) {
     const rawAnalysis = direct
-      ? await analyzeImageDirect({ ctx, config, image, model: harnessModel, signal, fetchImpl, credentialRef })
+      ? await analyzeImageDirect({ ctx, config, image, model: harnessModel, signal, fetchImpl, credentialRef, endpoint: directEndpoint, policy })
       : await analyzeImageWithStream({ ctx, config, image, provider, model: harnessModel, reasoningEffort, signal, streamImpl });
     analysisUsage = rawAnalysis.usage;
     const parsed = parseImageAnalysis(rawAnalysis.text);
@@ -510,7 +608,7 @@ export async function runHarnessSearch({
     searchResult = await ctx.web.search({ query: workingQuery, maxResults: config.maxSources, llmProvider: provider, signal });
   } catch (error) {
     if (isAbort(error, signal)) throw abortError();
-    if (isSearchAuthError(error)) {
+    if (!envOnly && searchAccountFallback && isSearchAuthError(error)) {
       try {
         searchResult = await searchWithDeepSeekAccount({ ctx, config, query: workingQuery, signal, fetchImpl });
       } catch (fallbackError) {
@@ -520,21 +618,28 @@ export async function runHarnessSearch({
       }
     }
     if (!searchResult) {
-      throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 联网搜索失败：' + (error instanceof Error ? error.message.slice(0, 200) : '未知错误'));
+      throw fail(label + ' 联网搜索失败：' + (error instanceof Error ? error.message.slice(0, 200) : '未知错误'));
     }
   }
   if (signal?.aborted) throw abortError();
   const sources = normalizeHarnessSources(searchResult?.sources, config);
-  if (sources.length === 0) {
-    throw new AppError('HARNESS_SEARCH_FAILED', 'DeepSeek Harness 未搜索到可用来源，无法基于联网结果解答。');
+  // 仅短词文字路径允许无来源：不中断，继续一次模型回答（知识兜底）；普通路径与图像仍严格报错。
+  const allowNoSources = Boolean(shortWord) && !image;
+  const knowledgeFallback = sources.length === 0 && allowNoSources;
+  if (sources.length === 0 && !knowledgeFallback) {
+    throw fail(label + ' 未搜索到可用来源，无法基于联网结果解答。');
   }
-  try { onSources?.(sources); } catch { /* 不回滚搜索 */ }
+  // 无来源时不发送 sources 事件，界面因此不会出现空来源卡片。
+  if (sources.length > 0) {
+    try { onSources?.(sources); } catch { /* 不回滚搜索 */ }
+  }
 
   if (direct) {
     const directResult = await runDirectHarnessAnswer({
       ctx, config, text, query: workingQuery, sources,
       image: Boolean(analysis), description: analysis ? analysis.description : undefined,
-      signal, fetchImpl, credentialRef,
+      followUp: follow, signal, fetchImpl, credentialRef, endpoint: directEndpoint, model: harnessModel, policy,
+      shortWord: Boolean(shortWord), noSources: knowledgeFallback,
     });
     if (signal?.aborted) throw abortError();
     try { onDelta?.(directResult.answer); } catch { /* ignore UI callback failure */ }
@@ -545,12 +650,13 @@ export async function runHarnessSearch({
       usage: analysisUsage ? addUsage(analysisUsage, answerUsage) : answerUsage,
       query: workingQuery,
       finishReason: 'stop',
+      ...(knowledgeFallback ? { knowledgeFallback: true } : {}),
     };
   }
 
-  const promptText = analysis
+  const promptText = analysis && !follow
     ? harnessImageUserPrompt(analysis.description, workingQuery, sources, config)
-    : harnessUserPrompt(text, workingQuery, sources, config);
+    : harnessUserPrompt(text, workingQuery, sources, config, { shortWord: Boolean(shortWord), noSources: knowledgeFallback });
   const messages = [{
     id: randomUUID(),
     role: 'user',
@@ -562,7 +668,7 @@ export async function runHarnessSearch({
     model: harnessModel,
     sessionId: 'dsh-screen-ask',
     messages,
-    system: harnessSystemPrompt(),
+    system: harnessSystemPrompt({ noSources: knowledgeFallback }),
     temperature: 1,
     maxTokens,
     ...(reasoningEffort ? { reasoningEffort } : {}),
@@ -605,6 +711,7 @@ export async function runHarnessSearch({
     sources,
     query: workingQuery,
     usage: analysisUsage ? addUsage(analysisUsage, answerUsage) : answerUsage,
+    ...(knowledgeFallback ? { knowledgeFallback: true } : {}),
     ...(finishReason ? { finishReason } : {}),
   };
 }

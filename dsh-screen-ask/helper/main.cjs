@@ -6,7 +6,7 @@
  * - 与 DSH 宿主通信：stdout 输出协议 JSON；宿主经 127.0.0.1 随机端口带令牌回调（Electron 在 Windows 上读不到 piped stdin）
  */
 const {
-  app, BrowserWindow, ipcMain, screen, desktopCapturer, clipboard, shell, globalShortcut, nativeImage,
+  app, BrowserWindow, ipcMain, screen, desktopCapturer, clipboard, shell, globalShortcut, nativeImage, dialog,
 } = require('electron');
 const path = require('node:path');
 const os = require('node:os');
@@ -16,7 +16,12 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const { execFile } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
-const { assessOcrText, prepareVisionImage } = require('./vision.cjs');
+const { assessOcrText, prepareVisionImage, isMeaningfulOcrText } = require('./vision.cjs');
+const {
+  FileError, DEFAULT_FILE_LIMITS, normalizeFileLimits, classifyFile, statFile,
+  readTextFile, readDocx, readXlsx, readPdfText, convertImageToPng, truncateChars,
+} = require('./file-source.cjs');
+const ReaderModel = require('./reader-model.cjs');
 
 const BUBBLE_WIDTH = 512;
 const BUBBLE_HEIGHT = 72;
@@ -26,6 +31,16 @@ const IDLE_WIDTH = 208;
 const IDLE_HEIGHT = 220;
 const OCR_LANGUAGE = 'zh-Hans-CN';
 const OCR_TIMEOUT_MS = 30000;
+// 系统文件选择框的“支持的文件”过滤器（旧版 Office 也列出，选中后给出“另存为”提示）。
+const FILE_DIALOG_EXTENSIONS = [
+  'txt', 'text', 'md', 'markdown', 'json', 'jsonc', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'csv', 'tsv', 'log',
+  'xml', 'yaml', 'yml', 'html', 'htm', 'css', 'scss', 'less', 'py', 'java', 'c', 'h', 'cpp', 'hpp', 'cs', 'go',
+  'rs', 'rb', 'php', 'sh', 'bash', 'zsh', 'bat', 'cmd', 'ps1', 'sql', 'ini', 'cfg', 'conf', 'toml', 'env',
+  'properties', 'vue', 'svelte', 'kt', 'swift', 'lua', 'r', 'tex', 'rst', 'srt', 'vtt',
+  'docx', 'xlsx', 'pdf',
+  'png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp', 'tif', 'tiff',
+  'doc', 'xls', 'ppt',
+];
 
 function log(...args) {
   try { process.stderr.write('[screen-ask helper ' + new Date().toISOString().slice(11, 23) + '] ' + args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ') + '\n'); } catch { /* ignore */ }
@@ -58,6 +73,9 @@ let lastStateMessage = null;
 let lastMode = 'frame';
 // 最近一次选取保留的压缩截图（仅内存，不落盘）；ask 带 image:true 时由主进程附上。
 let pendingImage = null;
+// 最近一次成功读取的文件元信息（仅本地展示用，不发给模型、不写审计）；以及从宿主 state 同步的文件限额。
+let pendingFile = null;
+let lastFileLimits = { ...DEFAULT_FILE_LIMITS };
 let registeredHotkey = null;
 let registeredHotkeyOk = false;
 let lastRollbackTarget = null;
@@ -100,6 +118,9 @@ function onHostMessage(message) {
     lastStateMessage = message;
     if (lastState && typeof lastState.mode === 'string') lastMode = lastState.mode;
     if (lastState && typeof lastState.hotkey === 'string') applyHotkey(lastState.hotkey);
+    if (message.configSummary && typeof message.configSummary === 'object' && message.configSummary.file) {
+      lastFileLimits = normalizeFileLimits(message.configSummary.file);
+    }
   }
   queueOrRelay(message);
 }
@@ -164,6 +185,9 @@ let bubble = null;
 let bubbleBottom = null;
 let windowMode = 'expanded'; // 'expanded' | 'idle'
 let idleDrag = null; // { timer, startCursor, startBounds, moved, last }：待机悬浮球拖拽（主进程轮询全局光标，避免跨 DPI 坐标误差）
+// 大屏阅读：打开期间 { fill, saved: { height, right, bottom, displayId } }；关闭时还原浮窗位置。
+let reader = null;
+let quitting = false;
 
 function positionBubble(display, width = BUBBLE_WIDTH, height = BUBBLE_HEIGHT) {
   const area = (display || screen.getPrimaryDisplay()).workArea;
@@ -238,7 +262,14 @@ function createBubble() {
     const message = event && typeof event === 'object' && 'message' in event ? event.message : rest[1];
     log('浮窗 console', String(level), String(message).slice(0, 300));
   });
-  bubble.on('closed', () => { stopIdleDrag(); bubble = null; });
+  // 大屏阅读期间首次关闭（Alt+F4 等）先返回浮窗；应用真正退出（before-quit）时放行。
+  bubble.on('close', (event) => {
+    if (reader && !quitting) {
+      event.preventDefault();
+      closeReaderWindow();
+    }
+  });
+  bubble.on('closed', () => { stopIdleDrag(); reader = null; bubble = null; });
   bubble.on('moved', () => {
     if (!bubble || bubble.isDestroyed()) return;
     const b = bubble.getBounds();
@@ -260,6 +291,7 @@ function showBubble() {
 function resizeBubble(height) {
   if (!bubble || bubble.isDestroyed()) return;
   if (windowMode === 'idle') return;
+  if (reader) return; // 大屏阅读期间不按浮窗内容调整窗口
   const h = Math.max(BUBBLE_HEIGHT, Math.min(BUBBLE_MAX_HEIGHT, Math.round(Number(height) || BUBBLE_HEIGHT)));
   const b = bubble.getBounds();
   const right = b.x + b.width;
@@ -305,6 +337,7 @@ function stopIdleDrag() {
 
 function beginIdleDrag() {
   if (!bubble || bubble.isDestroyed() || windowMode !== 'idle') return false;
+  if (reader) return false;
   stopIdleDrag();
   const bounds = bubble.getBounds();
   const cursor = screen.getCursorScreenPoint();
@@ -337,6 +370,7 @@ function endIdleDrag() {
 /** 切入/切出待机：切换窗口宽高但保持右下锚点，渲染层负责内容过渡动画。 */
 function setBubbleWindowMode(idle) {
   if (!bubble || bubble.isDestroyed()) return;
+  if (reader) return; // 大屏阅读期间不切入/切出待机
   stopIdleDrag();
   const mode = idle === true ? 'idle' : 'expanded';
   windowMode = mode;
@@ -352,9 +386,72 @@ function setBubbleWindowMode(idle) {
   }
 }
 
+// ------------------------------ 大屏阅读窗口 ------------------------------
+function readerDisplay(saved) {
+  const all = screen.getAllDisplays();
+  if (saved && saved.displayId !== undefined && saved.displayId !== null) {
+    const match = all.find((d) => String(d.id) === String(saved.displayId));
+    if (match) return match;
+  }
+  if (bubble && !bubble.isDestroyed()) return screen.getDisplayMatching(bubble.getBounds());
+  return screen.getPrimaryDisplay();
+}
+
+function applyReaderBounds(fill) {
+  if (!bubble || bubble.isDestroyed() || !reader) return null;
+  const display = readerDisplay(reader.saved);
+  const bounds = ReaderModel.computeReaderBounds(display.workArea, { fill: fill === true, pad: 16 });
+  try { bubble.setBounds({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }); } catch { /* ignore */ }
+  return bounds;
+}
+
+function openReaderWindow(options) {
+  if (!bubble || bubble.isDestroyed()) return { ok: false };
+  const fill = Boolean(options && options.fill === true);
+  if (!reader) {
+    const b = bubble.getBounds();
+    const display = screen.getDisplayMatching(b);
+    reader = {
+      fill,
+      saved: {
+        height: b.height,
+        right: b.x + b.width,
+        bottom: bubbleBottom != null ? bubbleBottom : b.y + b.height,
+        displayId: display.id,
+      },
+    };
+  } else {
+    reader.fill = fill;
+  }
+  stopIdleDrag();
+  if (windowMode === 'idle') windowMode = 'expanded';
+  const bounds = applyReaderBounds(reader.fill);
+  try { bubble.show(); bubble.focus(); } catch { /* ignore */ }
+  relayToRenderer('reader:event', { type: 'reader:open', fill: reader.fill, bounds });
+  return { ok: true, fill: reader.fill, bounds };
+}
+
+/** 关闭大屏阅读：还原浮窗位置/尺寸。由渲染层、窗口关闭拦截或宿主退出前调用。 */
+function closeReaderWindow() {
+  if (!reader) return { ok: false };
+  const saved = reader.saved;
+  reader = null;
+  if (bubble && !bubble.isDestroyed()) {
+    const restoreHeight = Math.max(BUBBLE_HEIGHT, Math.min(BUBBLE_MAX_HEIGHT, Math.round(Number(saved.height) || BUBBLE_HEIGHT)));
+    applyBubbleBounds(BUBBLE_WIDTH, restoreHeight, saved.right, saved.bottom);
+    try { bubble.showInactive(); } catch { /* ignore */ }
+  }
+  relayToRenderer('reader:event', { type: 'reader:close' });
+  return { ok: true };
+}
+
 // ------------------------------ 全局快捷键 ------------------------------
 function onHotkeyTriggered() {
   if (selecting) return;
+  if (lastMode === 'file') {
+    startFileSelection();
+    return;
+  }
   startSelection(lastMode);
 }
 
@@ -574,6 +671,225 @@ async function startSelection(mode) {
   }
 }
 
+// ------------------------------ 文件读取 ------------------------------
+function toHelperFileError(error) {
+  if (error instanceof HelperError) return error;
+  if (error instanceof FileError) return new HelperError(error.code, error.message);
+  if (error && typeof error.code === 'string' && error.code.indexOf('FILE_') === 0) {
+    return new HelperError(error.code, error.message || '读取文件失败，请重试。');
+  }
+  return new HelperError('FILE_READ_FAILED', '读取文件失败：' + (error && error.message ? String(error.message).slice(0, 160) : '未知错误'));
+}
+
+/**
+ * 读取用户选中的本地文件并按类型提取文字/图像：
+ * 文本/代码/Markdown、.docx、.xlsx、.pdf（前 N 页渲染 OCR）、图片（OCR + 视觉图）。
+ * 返回 { text, file, image, preferImage, hasImage, imageOnly, ocrFailed, ocrMeaningful, lowText }。
+ */
+async function readFileSelection(filePath, tmpDir) {
+  const limits = normalizeFileLimits(lastFileLimits);
+  const info = classifyFile(filePath);
+  if (info.kind === 'legacy') {
+    throw new HelperError('FILE_UNSUPPORTED', '暂不支持旧版 Office 文件（.' + info.ext + '），请在 Office 中另存为 .docx / .xlsx 或 PDF 后重试。');
+  }
+  if (info.kind === 'unsupported') {
+    throw new HelperError('FILE_UNSUPPORTED', '不支持读取该文件类型（.' + (info.ext || '无扩展名') + '）。支持文本/代码/Markdown、.docx、.xlsx、.pdf 与常见图片。');
+  }
+  let stat;
+  try {
+    stat = await statFile(filePath, limits);
+  } catch (error) {
+    throw toHelperFileError(error);
+  }
+  const bytes = stat.size;
+  const base = { name: info.name, ext: info.ext, kind: info.kind, bytes };
+
+  if (info.kind === 'text' || info.kind === 'docx' || info.kind === 'xlsx') {
+    let raw;
+    try {
+      if (info.kind === 'text') raw = await readTextFile(filePath, { limits });
+      else if (info.kind === 'docx') raw = await readDocx(filePath, { limits });
+      else raw = await readXlsx(filePath, { limits });
+    } catch (error) {
+      throw toHelperFileError(error);
+    }
+    const truncated = truncateChars(raw, limits.maxTextChars);
+    const assessment = assessOcrText(truncated.text);
+    return {
+      text: truncated.text,
+      file: { ...base, chars: truncated.chars, truncated: truncated.truncated, charLimit: truncated.limit },
+      image: null,
+      preferImage: false,
+      hasImage: false,
+      imageOnly: false,
+      ocrFailed: false,
+      ocrMeaningful: isMeaningfulOcrText ? isMeaningfulOcrText(truncated.text) : assessment.meaningful,
+      lowText: assessment.lowText,
+    };
+  }
+
+  if (info.kind === 'pdf') {
+    const pdfDir = path.join(tmpDir, 'pdf');
+    let pdf;
+    try {
+      pdf = await readPdfText(filePath, {
+        outDir: pdfDir,
+        maxPages: limits.maxPdfPages,
+        ocrPage: (pagePath) => runOcrFile(pagePath),
+      });
+    } catch (error) {
+      throw toHelperFileError(error);
+    }
+    const truncated = truncateChars(pdf.text, limits.maxTextChars);
+    const file = {
+      ...base, chars: truncated.chars, truncated: truncated.truncated, charLimit: truncated.limit,
+      pagesRead: pdf.pagesRead, pagesTotal: pdf.pagesTotal,
+    };
+    // 首页渲染图作为视觉分析素材；文字过少时自动走图像搜索。
+    let image = null;
+    const first = pdf.pages && pdf.pages[0];
+    if (first && first.path) {
+      try {
+        const pageImage = nativeImage.createFromPath(first.path);
+        if (pageImage && !pageImage.isEmpty()) image = prepareVisionImage(pageImage);
+      } catch (error) {
+        image = null;
+        log('PDF 首页图像准备失败', error && error.message ? String(error.message).slice(0, 120) : 'unknown');
+      }
+    }
+    if (truncated.text.trim() === '' && !image) {
+      throw new HelperError('FILE_EMPTY', '未能从 PDF 中识别到文字（可能为扫描件且系统 OCR 不可用），请检查文件后重试。');
+    }
+    const assessment = assessOcrText(truncated.text);
+    const preferImage = Boolean(assessment.preferImage && image);
+    return {
+      text: truncated.text,
+      file,
+      image,
+      preferImage,
+      hasImage: Boolean(image),
+      imageOnly: preferImage,
+      ocrFailed: false,
+      ocrMeaningful: assessment.meaningful,
+      lowText: assessment.lowText,
+    };
+  }
+
+  // image
+  const imgDir = path.join(tmpDir, 'img');
+  let converted;
+  try {
+    converted = await convertImageToPng(filePath, { outDir: imgDir });
+  } catch (error) {
+    throw toHelperFileError(error);
+  }
+  let imageObj = null;
+  try {
+    imageObj = nativeImage.createFromPath(converted.pngPath);
+  } catch {
+    imageObj = null;
+  }
+  if (!imageObj || imageObj.isEmpty()) {
+    throw new HelperError('FILE_PARSE_FAILED', '无法解码该图片文件，请换一张图片重试。');
+  }
+  let text = '';
+  let ocrCode = '';
+  try {
+    text = await recognizeImage(imageObj);
+  } catch (error) {
+    const err = normalizeError(error);
+    if (err.code === 'CAPTURE_FAILED') throw new HelperError('FILE_PARSE_FAILED', '无法读取该图片：' + err.message);
+    ocrCode = err.code;
+  }
+  const assessment = assessOcrText(text);
+  if (text !== '' && assessment.preferImage) ocrCode = 'OCR_NO_TEXT';
+  let image = null;
+  let prepareError = null;
+  try {
+    image = prepareVisionImage(imageObj);
+  } catch (error) {
+    prepareError = error;
+  }
+  if (!image && text.trim() === '') {
+    throw new HelperError('FILE_PARSE_FAILED', '无法读取该图片：' + (prepareError && prepareError.message ? String(prepareError.message).slice(0, 120) : '图片无法用于文字识别或图像分析'));
+  }
+  const truncated = truncateChars(text, limits.maxTextChars);
+  const preferImage = Boolean(assessment.preferImage && image);
+  return {
+    text: truncated.text,
+    file: { ...base, chars: truncated.chars, truncated: truncated.truncated, charLimit: truncated.limit },
+    image,
+    preferImage,
+    hasImage: Boolean(image),
+    imageOnly: preferImage,
+    ocrFailed: Boolean(ocrCode),
+    ocrMeaningful: assessment.meaningful,
+    lowText: assessment.lowText,
+  };
+}
+
+/**
+ * 文件模式：弹出系统文件选择框 → 读取/解析 → 把结果交给渲染层（随后自动 ask）。
+ * 临时目录使用 os.tmpdir()/dsh-screen-ask-file-*，无论成功失败都在 finally 中清理。
+ */
+async function startFileSelection() {
+  if (selecting) return { ok: false, busy: true };
+  selecting = true;
+  pendingImage = null;
+  pendingFile = null;
+  let tmpDir = null;
+  try {
+    const owner = bubble && !bubble.isDestroyed() && bubble.isVisible() ? bubble : null;
+    const options = {
+      title: '选择要读取的文件',
+      buttonLabel: '读取',
+      properties: ['openFile'],
+      filters: [
+        { name: '支持的文件', extensions: FILE_DIALOG_EXTENSIONS },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    };
+    let picked;
+    try {
+      picked = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
+    } catch (error) {
+      throw new HelperError('FILE_READ_FAILED', '无法打开文件选择框：' + (error && error.message ? String(error.message).slice(0, 160) : '未知错误'));
+    }
+    if (!picked || picked.canceled || !Array.isArray(picked.filePaths) || picked.filePaths.length === 0) {
+      relayToRenderer('selection:event', { type: 'selection:cancel' });
+      return { ok: false, canceled: true };
+    }
+    tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-screen-ask-file-'));
+    const result = await readFileSelection(picked.filePaths[0], tmpDir);
+    pendingImage = result.image ? { mimeType: result.image.mimeType, data: result.image.data } : null;
+    pendingFile = result.file || null;
+    log('文件读取完成', 'kind=' + result.file.kind, 'bytes=' + result.file.bytes, 'chars=' + result.file.chars,
+      'truncated=' + result.file.truncated, 'pages=' + (result.file.pagesRead || 0) + '/' + (result.file.pagesTotal || 0),
+      'hasImage=' + result.hasImage);
+    relayToRenderer('selection:event', {
+      type: 'selection:result',
+      source: 'file',
+      text: result.text,
+      mode: 'file',
+      file: result.file,
+      preferImage: result.preferImage,
+      hasImage: result.hasImage,
+      imageOnly: result.imageOnly,
+      ocrFailed: result.ocrFailed,
+      ocrMeaningful: result.ocrMeaningful,
+      lowText: result.lowText,
+    });
+    return { ok: true, kind: result.file.kind, chars: result.file.chars };
+  } catch (error) {
+    const err = normalizeError(error);
+    relayToRenderer('selection:event', { type: 'selection:error', code: err.code, message: err.message });
+    return { ok: false, code: err.code };
+  } finally {
+    selecting = false;
+    if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 // Windows OCR 会在汉字之间插入空格；清理后便于显示与组成搜索问句。
 function cleanOcrLine(raw) {
   let s = String(raw || '')
@@ -715,7 +1031,12 @@ ipcMain.on('bridge:to-host', (_event, message) => {
 });
 
 ipcMain.handle('app:select', async (_event, mode) => {
+  if (mode === 'file') return startFileSelection();
   return startSelection(mode);
+});
+
+ipcMain.handle('app:pick-file', async () => {
+  return startFileSelection();
 });
 
 ipcMain.on('app:resize', (_event, height) => {
@@ -724,6 +1045,18 @@ ipcMain.on('app:resize', (_event, height) => {
 
 ipcMain.on('app:set-window-mode', (_event, idle) => {
   setBubbleWindowMode(idle === true);
+});
+
+ipcMain.handle('app:reader-open', (_event, options) => openReaderWindow(options || {}));
+
+ipcMain.handle('app:reader-close', () => closeReaderWindow());
+
+ipcMain.handle('app:reader-fill', (_event, fill) => {
+  if (!bubble || bubble.isDestroyed() || !reader) return { ok: false };
+  reader.fill = fill === true;
+  const bounds = applyReaderBounds(reader.fill);
+  relayToRenderer('reader:event', { type: 'reader:fill', fill: reader.fill, bounds });
+  return { ok: true, fill: reader.fill, bounds };
 });
 
 ipcMain.on('app:idle-drag-start', () => {
@@ -775,6 +1108,7 @@ app.whenReady().then(() => {
 
 function positionIfOffscreen() {
   if (!bubble || bubble.isDestroyed()) return;
+  if (reader) return; // 阅读器位置由自身逻辑处理
   const b = bubble.getBounds();
   const width = windowMode === 'idle' ? IDLE_WIDTH : BUBBLE_WIDTH;
   const height = windowMode === 'idle' ? IDLE_HEIGHT : b.height;
@@ -790,6 +1124,7 @@ function positionIfOffscreen() {
 }
 
 app.on('window-all-closed', () => { /* 保持助手进程存活，等待宿主 */ });
+app.on('before-quit', () => { quitting = true; });
 app.on('will-quit', () => {
   try { globalShortcut.unregisterAll(); } catch { /* ignore */ }
 });

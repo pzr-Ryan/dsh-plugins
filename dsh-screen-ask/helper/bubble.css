@@ -305,9 +305,11 @@ button:disabled { cursor: default; }
 /* 窗口待机尺寸 208x220：右/下锚点保持不动，窗口宽高切换时画面不跳动。 */
 .idle {
   position: absolute; right: 8px; bottom: 8px; width: 192px; height: 204px;
-  display: none; cursor: pointer; outline: none; -webkit-app-region: no-drag;
-  user-select: none;
+  display: none; cursor: grab; outline: none; -webkit-app-region: no-drag;
+  user-select: none; touch-action: none;
 }
+body.idle-dragging .idle { cursor: grabbing; }
+body.idle-dragging .idle .idle-cat { animation-play-state: paused; }
 body.idle-enter .idle, body.idle-visible .idle, body.is-idle .idle, body.idle-wake .idle { display: block; }
 body.idle-enter .idle { opacity: 0; transform: translateY(14px) scale(0.55); }
 body.idle-visible .idle, body.is-idle .idle {

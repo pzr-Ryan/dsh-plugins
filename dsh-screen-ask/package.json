@@ -1,6 +1,6 @@
 {
   "name": "dsh-screen-ask",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "识屏搜索：框选桌面区域，本地 OCR 识别文字，并通过 DeepSeek 官网搜索或 DeepSeek Harness 联网解答。罗小黑风格浮窗。",
   "icon": "assets/icon.svg",
   "type": "module",

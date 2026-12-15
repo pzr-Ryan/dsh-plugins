@@ -83,6 +83,8 @@
   let idleFrameTimer = 0;
   let idleFrameResetTimer = 0;
   let lastActivityReset = 0;
+  let idleDrag = null;
+  let suppressIdleClick = false;
   const IDLE_WINDOW_HEIGHT = 220;
 
   function activeId() { return state.active ? state.active.id : null; }
@@ -225,6 +227,7 @@
   }
   function wakeIdle(immediate) {
     if (!state.idle && !state.idleTransition) { resetIdleTimer(); return; }
+    cancelIdleDrag();
     clearIdleTimer();
     if (idleAnimTimer) { window.clearTimeout(idleAnimTimer); idleAnimTimer = 0; }
     stopIdleAnimations();
@@ -1129,8 +1132,49 @@
     render();
   });
   selectBtn.addEventListener('click', () => { requestSelect(); });
+  function cancelIdleDrag() {
+    if (!idleDrag) return;
+    const drag = idleDrag;
+    idleDrag = null;
+    document.body.classList.remove('idle-dragging');
+    try { if (idleEl.hasPointerCapture && idleEl.hasPointerCapture(drag.pointerId)) idleEl.releasePointerCapture(drag.pointerId); } catch (e) { /* ignore */ }
+    try { api.idleDragEnd(); } catch (e) { /* ignore */ }
+  }
+  function endIdleDrag(event, cancelled) {
+    if (!idleDrag) return;
+    if (event && event.pointerId !== undefined && event.pointerId !== idleDrag.pointerId) return;
+    const drag = idleDrag;
+    idleDrag = null;
+    document.body.classList.remove('idle-dragging');
+    try { if (idleEl.hasPointerCapture && idleEl.hasPointerCapture(drag.pointerId)) idleEl.releasePointerCapture(drag.pointerId); } catch (e) { /* ignore */ }
+    let moved = drag.moved;
+    try { const res = api.idleDragEnd(); if (res && res.moved) moved = true; } catch (e) { /* ignore */ }
+    if (moved || cancelled) {
+      suppressIdleClick = true;
+      window.setTimeout(() => { suppressIdleClick = false; }, 600);
+    }
+  }
+  idleEl.addEventListener('pointerdown', (event) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (!state.idle || state.idleTransition) return;
+    suppressIdleClick = false;
+    idleDrag = { pointerId: event.pointerId, startX: event.screenX, startY: event.screenY, moved: false };
+    document.body.classList.add('idle-dragging');
+    try { idleEl.setPointerCapture(event.pointerId); } catch (e) { /* ignore */ }
+    try { api.idleDragStart(); } catch (e) { /* ignore */ }
+    event.preventDefault();
+  });
+  idleEl.addEventListener('pointermove', (event) => {
+    if (!idleDrag || event.pointerId !== idleDrag.pointerId) return;
+    if (Math.abs(event.screenX - idleDrag.startX) >= 4 || Math.abs(event.screenY - idleDrag.startY) >= 4) idleDrag.moved = true;
+  });
+  idleEl.addEventListener('pointerup', (event) => endIdleDrag(event, false));
+  idleEl.addEventListener('pointercancel', (event) => endIdleDrag(event, true));
+  idleEl.addEventListener('lostpointercapture', (event) => endIdleDrag(event, false));
   idleEl.addEventListener('click', (event) => {
     event.preventDefault();
+    if (suppressIdleClick) { suppressIdleClick = false; return; }
+    if (idleDrag) return;
     wakeIdle(false);
   });
   idleEl.addEventListener('keydown', (event) => {

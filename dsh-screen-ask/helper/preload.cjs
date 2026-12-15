@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('screenAsk', {
   select: (mode) => ipcRenderer.invoke('app:select', mode),
   resize: (height) => ipcRenderer.send('app:resize', height),
   setWindowMode: (idle) => ipcRenderer.send('app:set-window-mode', idle === true),
+  idleDragStart: () => ipcRenderer.send('app:idle-drag-start'),
+  idleDragEnd: () => ipcRenderer.sendSync('app:idle-drag-end'),
   copyText: (text) => ipcRenderer.invoke('app:copy', text),
   openExternal: (url) => ipcRenderer.invoke('app:open-external', url),
   overlayReady: () => ipcRenderer.invoke('overlay:data'),

@@ -163,6 +163,7 @@ startHostCallbackServer();
 let bubble = null;
 let bubbleBottom = null;
 let windowMode = 'expanded'; // 'expanded' | 'idle'
+let idleDrag = null; // { timer, startCursor, startBounds, moved, last }：待机悬浮球拖拽（主进程轮询全局光标，避免跨 DPI 坐标误差）
 
 function positionBubble(display, width = BUBBLE_WIDTH, height = BUBBLE_HEIGHT) {
   const area = (display || screen.getPrimaryDisplay()).workArea;
@@ -237,7 +238,7 @@ function createBubble() {
     const message = event && typeof event === 'object' && 'message' in event ? event.message : rest[1];
     log('浮窗 console', String(level), String(message).slice(0, 300));
   });
-  bubble.on('closed', () => { bubble = null; });
+  bubble.on('closed', () => { stopIdleDrag(); bubble = null; });
   bubble.on('moved', () => {
     if (!bubble || bubble.isDestroyed()) return;
     const b = bubble.getBounds();
@@ -285,9 +286,58 @@ function applyBubbleBounds(width, height, right, bottom) {
   bubbleBottom = Math.round(y) + h;
 }
 
+function clampToWorkArea(x, y, width, height, display) {
+  const area = (display || screen.getPrimaryDisplay()).workArea;
+  const maxX = Math.max(area.x, area.x + area.width - width);
+  const maxY = Math.max(area.y, area.y + area.height - height);
+  return {
+    x: Math.round(Math.min(maxX, Math.max(area.x, x))),
+    y: Math.round(Math.min(maxY, Math.max(area.y, y))),
+  };
+}
+
+function stopIdleDrag() {
+  const drag = idleDrag;
+  idleDrag = null;
+  if (drag && drag.timer) { try { clearInterval(drag.timer); } catch { /* ignore */ } }
+  return drag;
+}
+
+function beginIdleDrag() {
+  if (!bubble || bubble.isDestroyed() || windowMode !== 'idle') return false;
+  stopIdleDrag();
+  const bounds = bubble.getBounds();
+  const cursor = screen.getCursorScreenPoint();
+  const drag = { timer: null, startCursor: cursor, startBounds: bounds, moved: false, last: { x: bounds.x, y: bounds.y } };
+  idleDrag = drag;
+  drag.timer = setInterval(() => {
+    if (idleDrag !== drag || !bubble || bubble.isDestroyed() || windowMode !== 'idle') { stopIdleDrag(); return; }
+    const now = screen.getCursorScreenPoint();
+    const dx = now.x - drag.startCursor.x;
+    const dy = now.y - drag.startCursor.y;
+    if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+    drag.moved = true;
+    const display = screen.getDisplayNearestPoint(now);
+    const pos = clampToWorkArea(drag.startBounds.x + dx, drag.startBounds.y + dy, IDLE_WIDTH, IDLE_HEIGHT, display);
+    if (pos.x === drag.last.x && pos.y === drag.last.y) return;
+    drag.last = pos;
+    try {
+      bubble.setBounds({ x: pos.x, y: pos.y, width: IDLE_WIDTH, height: IDLE_HEIGHT });
+    } catch { /* ignore */ }
+    bubbleBottom = pos.y + IDLE_HEIGHT;
+  }, 10);
+  return true;
+}
+
+function endIdleDrag() {
+  const drag = stopIdleDrag();
+  return { moved: !!(drag && drag.moved), x: drag ? drag.last.x : null, y: drag ? drag.last.y : null };
+}
+
 /** 切入/切出待机：切换窗口宽高但保持右下锚点，渲染层负责内容过渡动画。 */
 function setBubbleWindowMode(idle) {
   if (!bubble || bubble.isDestroyed()) return;
+  stopIdleDrag();
   const mode = idle === true ? 'idle' : 'expanded';
   windowMode = mode;
   const b = bubble.getBounds();
@@ -674,6 +724,14 @@ ipcMain.on('app:resize', (_event, height) => {
 
 ipcMain.on('app:set-window-mode', (_event, idle) => {
   setBubbleWindowMode(idle === true);
+});
+
+ipcMain.on('app:idle-drag-start', () => {
+  beginIdleDrag();
+});
+
+ipcMain.on('app:idle-drag-end', (event) => {
+  event.returnValue = endIdleDrag();
 });
 
 ipcMain.handle('app:copy', (_event, text) => {

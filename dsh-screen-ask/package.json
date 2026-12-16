@@ -1,6 +1,6 @@
 {
   "name": "dsh-screen-ask",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "识屏搜索：框选/全屏/文件读取，本地 OCR 与文件解析，DeepSeek 官网、Harness 或自定义渠道联网解答，支持大屏阅读与结果追问。罗小黑风格浮窗。",
   "icon": "assets/icon.svg",
   "type": "module",

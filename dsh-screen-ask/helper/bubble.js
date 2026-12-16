@@ -1397,16 +1397,13 @@
     const selectionOnly = state.selectionError && !state.active && !state.result && !state.error && !state.needConfirm;
     const fileSelectionError = Boolean(state.selectionError && (/^FILE_/.test(String(state.selectionError.code || '')) || state.mode === 'file' || state.source === 'file'));
     const reselectLabel = state.source === 'file' ? '重新选择文件' : '重新选取';
-    // 大屏阅读入口：位于解答面板顶部、「识屏解答」标题栏上方；生成中与完成后常驻可按。
-    if (hasReaderContent()) {
-      const entryBar = make('div', 'reader-entry');
-      const entryBtn = button('大屏阅读', 'reader-entry-btn', () => openReader(), '进入大屏阅读（Ctrl+Shift+E）');
-      entryBtn.appendChild(make('span', 'reader-entry-key', 'Ctrl+Shift+E'));
-      entryBar.appendChild(entryBtn);
-      entryBar.appendChild(make('span', 'reader-entry-hint', '大屏阅读答案'));
-      mainEl.appendChild(entryBar);
-    }
+    // 顶部标题栏：大屏阅读入口与「识屏解答」收起键同一行，且固定在解答面板最顶部（滚动时吸顶）。
     const head = make('div', 'head');
+    if (hasReaderContent()) {
+      const entryBtn = button('大屏阅读', 'reader-entry-btn', () => openReader(), '进入大屏阅读（Ctrl+Shift+E）');
+      entryBtn.setAttribute('aria-keyshortcuts', 'Control+Shift+E');
+      head.appendChild(entryBtn);
+    }
     let titleText = '识屏解答';
     if (selectionOnly) titleText = fileSelectionError ? '文件读取失败' : '识别失败';
     else if (state.needConfirm) titleText = '确认解答';

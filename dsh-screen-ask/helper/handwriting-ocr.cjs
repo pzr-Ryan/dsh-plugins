@@ -8,6 +8,7 @@
  */
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { pathToFileURL } = require('node:url');
 const { assessOcrText, isMeaningfulOcrText } = require('./vision.cjs');
 
@@ -18,9 +19,12 @@ const DET_MODEL = 'PP-OCRv5_mobile_det.onnx';
 const REC_MODEL = 'PP-OCRv5_mobile_rec.onnx';
 const DICT_FILE = 'PP-OCRv5_mobile_rec.dict.json';
 const COMMON_CHARS_FILE = path.join(RESOURCE_DIR, 'common-chars.txt');
+const LEXICON_FILE = path.join(RESOURCE_DIR, 'lexicon.txt.gz');
 const DEFAULTS = Object.freeze({
   maxSide: 1280, threshold: 0.2, minArea: 4, minConf: 0.35, targetHeight: 48,
   deskew: true, maxSkew: 10, refine: true, padX: 3, padY: 1, orientation: true, disableOrientation: false,
+  lmWeight: 0.05, lengthBonus: 0.28, beam: true, beamWidth: 6, topK: 6, beamCandidates: 6,
+  lineVariants: true, variantConf: 0.62,
 });
 const CN_PATTERN_FIXES = [
   // 手写常见错字/漏字（保守词级替换，避免破坏正常文本）
@@ -38,12 +42,19 @@ const CN_PATTERN_FIXES = [
   [/示波[婴器]?(?=[，。；、，\s]|$)/g, '示波器'],
   [/没计/g, '设计'], [/以尽/g, '以及'], [/主票/g, '主要'], [/处干/g, '处于'], [/平经/g, '平缓'],
   [/放申/g, '放电'], [/击亲/g, '击穿'],
+  [/楼地(?!面)/g, '接地'], [/太地/g, '大地'], [/地奏/g, '地表'], [/闻隙/g, '间隙'], [/充极/g, '流极'],
+  [/里压(?=极|时|表|值|源|波|器)/g, '电压'], [/中击(?=电压|实验|发生器)/g, '冲击'], [/击冲击/g, '冲击'],
+  [/冲击惠压/g, '冲击电压'], [/破电实验/g, '放电实验'], [/冲击然验/g, '冲击实验'],
+  [/高阳态/g, '高阻态'], [/高干阈值/g, '高于阈值'], [/低古[國国]?值/g, '低于阈值'],
+  [/转换力低阻/g, '转换为低阻'], [/气[、，]体放电/g, '气体放电'], [/反应器件/g, '反映器件'],
+  [/冲击电压发生更/g, '冲击电压发生器'], [/多细电、?容/g, '多组电容'],
 ];
 let ortPromise = null;
 let detSession = null;
 let recSession = null;
 let dictionary = null;
 let commonSet = null;
+let lexicon = null;
 
 function loadOrt() {
   if (!ortPromise) {
@@ -263,6 +274,93 @@ function rowSort(lines) {
   return out;
 }
 
+/** 过滤页面边缘/对页的孤立短碎片（如侧拍页混入的“兵站”“指导”“四”），保留与正文左对齐的短行。 */
+function filterPageFragments(boxes, w, h) {
+  if (!Array.isArray(boxes) || boxes.length < 4) return boxes;
+  const widths = boxes.map((b) => b.x1 - b.x0).sort((a, b) => a - b);
+  const top = boxes.slice().sort((a, b) => (b.x1 - b.x0) - (a.x1 - a.x0)).slice(0, Math.max(2, Math.ceil(boxes.length * 0.4)));
+  const refW = top[Math.floor(top.length / 2)].x1 - top[Math.floor(top.length / 2)].x0 || widths[widths.length - 1];
+  const longOnes = boxes.filter((b) => (b.x1 - b.x0) >= refW * 0.55);
+  const lefts = longOnes.map((b) => b.x0).sort((a, b) => a - b);
+  const blockLeft = lefts.length ? lefts[Math.floor(lefts.length / 2)] : 0;
+  const shortMax = Math.max(0.32 * refW, 0.18 * w);
+  const margin = 0.06 * w;
+  const kept = boxes.filter((b) => {
+    const bw = b.x1 - b.x0;
+    if (bw >= shortMax) return true;
+    if (b.x0 < blockLeft - margin) return false;
+    if (b.x0 > blockLeft + 0.30 * w) return false;
+    return true;
+  });
+  return kept.length ? kept : boxes;
+}
+
+/** 在检测框未覆盖的垂直空隙中，用去点线后的全页墨迹投影补回漏检文本行。 */
+function findMissedLineBoxes(rgb, w, h, boxes, opts = {}) {
+  const lum = luminance(rgb, w, h);
+  const bg = boxBlurLum(lum, w, h, Math.max(10, Math.round(Math.min(w, h) * 0.018)));
+  const ink = new Uint8Array(w * h);
+  let inkTotal = 0;
+  for (let i = 0; i < w * h; i++) if (bg[i] - lum[i] > 22) { ink[i] = 1; inkTotal++; }
+  if (inkTotal < 50) return [];
+  const seen = new Uint8Array(w * h), clean = new Uint8Array(w * h);
+  const stack = new Int32Array(w * h), pts = new Int32Array(w * h);
+  for (let start = 0; start < w * h; start++) {
+    if (!ink[start] || seen[start]) continue;
+    let sp = 0, pn = 0; stack[sp++] = start; seen[start] = 1;
+    while (sp > 0) {
+      const p = stack[--sp]; pts[pn++] = p;
+      const px = p % w, py = (p / w) | 0;
+      for (let dy = -1; dy <= 1; dy++) { const ny = py + dy; if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) { if (!dx && !dy) continue; const nx = px + dx; if (nx < 0 || nx >= w) continue; const q = ny * w + nx; if (ink[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
+      }
+    }
+    if (pn >= 14) for (let k = 0; k < pn; k++) clean[pts[k]] = 1;
+  }
+  const rows = new Int32Array(h);
+  for (let y = 0; y < h; y++) { let c = 0; const off = y * w; for (let x = 0; x < w; x++) if (clean[off + x]) c++; rows[y] = c; }
+  const rowTh = Math.max(2, Math.round(w * 0.012));
+  const bands = []; let s = -1, lastInk = -1;
+  for (let y = 0; y <= h; y++) {
+    const has = y < h && rows[y] >= rowTh;
+    if (has) { if (s < 0) s = y; lastInk = y; }
+    else if (s >= 0 && y - lastInk > 2) { bands.push([s, lastInk + 1]); s = -1; }
+  }
+  const out = [];
+  const minH = 8, maxH = Math.max(40, Math.round(h * 0.22));
+  const margin = typeof opts.margin === 'number' ? opts.margin : 0.04;
+  for (const [by0, by1] of bands) {
+    const bh = by1 - by0;
+    if (bh < minH || bh > maxH) continue;
+    // 页面顶/底边缘带多为页眉、页脚、装订边或对页杂墨，不当作漏行补检
+    if (by0 < h * 0.04 || by1 > h * 0.96) continue;
+    let overlap = 0;
+    for (const b of boxes) overlap += Math.max(0, Math.min(by1, b.y1) - Math.max(by0, b.y0));
+    if (overlap > bh * 0.3) continue;
+    const cols = new Int32Array(w);
+    for (let y = by0; y < by1; y++) { const off = y * w; for (let x = 0; x < w; x++) if (clean[off + x]) cols[x]++; }
+    // 找最长连续墨迹列簇（允许小间隙），避免把远处孤立噪点框入
+    const gapMax = Math.max(8, Math.round(w * 0.03));
+    let best = null;
+    let cs = -1, last = -1;
+    for (let x = 0; x <= w; x++) {
+      const has = x < w && cols[x] > 0;
+      if (has) { if (cs < 0) cs = x; last = x; }
+      else if (cs >= 0 && x - last > gapMax) { if (!best || last - cs > best[1] - best[0]) best = [cs, last]; cs = -1; }
+    }
+    if (!best) continue;
+    const bw = best[1] - best[0] + 1;
+    if (bw < Math.max(50, w * 0.06)) continue;
+    if (best[0] < w * margin || best[1] > w * (1 - margin)) {
+      // 允许正文靠边，但过窄的近边缘碎片不要补
+      if (bw < w * 0.16) continue;
+    }
+    const px = 3;
+    out.push({ x0: Math.max(0, best[0] - px), y0: Math.max(0, by0 - 1), x1: Math.min(w, best[1] + 1 + px), y1: Math.min(h, by1 + 1), area: bw * bh, recovered: true });
+  }
+  return out;
+}
+
 function cropResizeRGB(src, sw, sh, box, targetH) {
   const x0 = Math.max(0, Math.floor(box.x0)), y0 = Math.max(0, Math.floor(box.y0));
   const x1 = Math.min(sw, Math.ceil(box.x1)), y1 = Math.min(sh, Math.ceil(box.y1));
@@ -293,11 +391,12 @@ function cropResizeRGB(src, sw, sh, box, targetH) {
 
 /** CTC 贪心解码（忽略空白 token 与连续重复）。 */
 function decodeRec(out, dict) {
-  if (!out || !out.dims || out.dims.length < 3) return { text: '', conf: 0 };
+  if (!out || !out.dims || out.dims.length < 3) return { text: '', conf: 0, logProb: -Infinity, T: 0 };
   const T = out.dims[1], C = out.dims[2];
   const data = out.data;
   let prev = 0, text = '';
   const probs = [];
+  let logProb = 0;
   for (let t = 0; t < T; t++) {
     let best = 0, bi = 0;
     const baseIdx = t * C;
@@ -305,6 +404,7 @@ function decodeRec(out, dict) {
       const v = data[baseIdx + c];
       if (v > best) { best = v; bi = c; }
     }
+    logProb += Math.log(Math.max(best, 1e-12));
     if (bi !== 0 && bi !== prev) {
       const ch = dict[bi - 1];
       if (ch !== undefined) { text += ch; probs.push(best); }
@@ -312,7 +412,140 @@ function decodeRec(out, dict) {
     prev = bi;
   }
   const conf = probs.length ? probs.reduce((a, b) => a + b, 0) / probs.length : 0;
-  return { text: text.trim(), conf };
+  return { text: text.trim(), conf, logProb, T };
+}
+
+function logAdd(a, b) {
+  if (a === -Infinity) return b;
+  if (b === -Infinity) return a;
+  const m = Math.max(a, b);
+  return m + Math.log(Math.exp(a - m) + Math.exp(b - m));
+}
+
+/** CTC prefix beam search：保留多个候选文本，便于后续用词典/语言模型重排。 */
+function decodeRecBeam(out, dict, options = {}) {
+  if (!out || !out.dims || out.dims.length < 3) return [];
+  const T = out.dims[1], C = out.dims[2], data = out.data;
+  const beamWidth = Math.max(1, Math.min(24, options.beamWidth || 6));
+  const topK = Math.max(1, Math.min(20, options.topK || 6));
+  let beams = new Map([['', { b: 0, nb: -Infinity }]]);
+  const idxBuf = new Int32Array(topK), probBuf = new Float32Array(topK);
+  for (let t = 0; t < T; t++) {
+    const base = t * C;
+    let fill = 0;
+    for (let c = 1; c < C; c++) {
+      const v = data[base + c];
+      if (fill < topK) { idxBuf[fill] = c; probBuf[fill] = v; fill++; }
+      else {
+        let worst = 0;
+        for (let k = 1; k < topK; k++) if (probBuf[k] < probBuf[worst]) worst = k;
+        if (v > probBuf[worst]) { idxBuf[worst] = c; probBuf[worst] = v; }
+      }
+    }
+    const logBlank = Math.log(Math.max(data[base], 1e-12));
+    const next = new Map();
+    const merge = (pref, blank, non) => {
+      let e = next.get(pref);
+      if (!e) { e = { b: -Infinity, nb: -Infinity }; next.set(pref, e); }
+      e.b = logAdd(e.b, blank); e.nb = logAdd(e.nb, non);
+    };
+    const topTokens = [];
+    for (let k = 0; k < fill; k++) {
+      const ch = dict[idxBuf[k] - 1];
+      if (ch === undefined) continue;
+      const lp = Math.log(Math.max(probBuf[k], 1e-12));
+      topTokens.push({ ch, lp });
+    }
+    for (const [pref, e] of beams) {
+      const total = logAdd(e.b, e.nb);
+      merge(pref, total + logBlank, -Infinity);
+      const lastCh = pref ? pref.slice(-1) : '';
+      for (const { ch, lp } of topTokens) {
+        if (ch === lastCh) {
+          // 与前缀末字相同：非空白延续仍折叠为原前缀；空白后再出现则追加新字
+          merge(pref, -Infinity, e.nb + lp);
+          merge(pref + ch, -Infinity, e.b + lp);
+        } else {
+          merge(pref + ch, -Infinity, total + lp);
+        }
+      }
+    }
+    const arr = Array.from(next.entries()).map(([text, e]) => ({ text, e, score: logAdd(e.b, e.nb) }));
+    arr.sort((a, b) => b.score - a.score);
+    beams = new Map(arr.slice(0, beamWidth).map((x) => [x.text, x.e]));
+  }
+  const res = [];
+  for (const [text, e] of beams) {
+    const logProb = logAdd(e.b, e.nb);
+    res.push({ text: text.trim(), logProb, conf: Math.exp(logProb / Math.max(1, T)), T });
+  }
+  res.sort((a, b) => b.logProb - a.logProb);
+  return res;
+}
+
+function loadLexicon() {
+  if (lexicon) return lexicon;
+  try {
+    const raw = zlib.gunzipSync(fs.readFileSync(LEXICON_FILE)).toString('utf8');
+    const map = new Map();
+    let total = 0, maxLen = 1;
+    for (const line of raw.split('\n')) {
+      const sp = line.lastIndexOf(' ');
+      if (sp <= 0) continue;
+      const w = line.slice(0, sp), f = Number(line.slice(sp + 1));
+      if (!w || !Number.isFinite(f) || f <= 0) continue;
+      map.set(w, f); total += f;
+      if (Array.from(w).length > maxLen && Array.from(w).length <= 6) maxLen = Array.from(w).length;
+    }
+    const logTotal = Math.log(total + 1);
+    const scores = new Map();
+    for (const [w, f] of map) scores.set(w, Math.log(f) - logTotal);
+    lexicon = { scores, maxLen: Math.min(maxLen, 4) };
+  } catch { lexicon = { scores: new Map(), maxLen: 1 }; }
+  return lexicon;
+}
+
+function lmScoreStats(text) {
+  const lex = loadLexicon();
+  if (!lex.scores.size) return { total: 0, avg: 0, chars: 0 };
+  const runs = String(text || '').match(/[\u3400-\u9fff]+/g) || [];
+  let total = 0, chars = 0;
+  const OOV = -12;
+  for (const run of runs) {
+    const arr = Array.from(run), n = arr.length;
+    const dp = new Float64Array(n + 1); dp.fill(-Infinity); dp[0] = 0;
+    for (let i = 1; i <= n; i++) {
+      for (let len = 1; len <= Math.min(lex.maxLen, i); len++) {
+        const w = arr.slice(i - len, i).join('');
+        let sc; let val = lex.scores.get(w);
+        if (val !== undefined) sc = val; else if (len === 1) sc = OOV; else continue;
+        if (dp[i - len] + sc > dp[i]) dp[i] = dp[i - len] + sc;
+      }
+      if (dp[i] === -Infinity) dp[i] = dp[i - 1] + OOV;
+    }
+    total += dp[n]; chars += n;
+  }
+  return { total, avg: chars ? total / chars : 0, chars };
+}
+
+function lmScoreText(text) {
+  return lmScoreStats(text).avg;
+}
+
+/** 用识别置信度与语言模型均分对候选重排，返回最终文本、置信度和候选信息。 */
+function chooseDecodeCandidate(candidates, options = {}) {
+  if (!candidates.length) return { text: '', conf: 0 };
+  const lmWeight = typeof options.lmWeight === 'number' ? options.lmWeight : 0.05;
+  const lengthBonus = typeof options.lengthBonus === 'number' ? options.lengthBonus : 0.28;
+  const best = candidates.map((c) => {
+    const txt = c.text;
+    const st = lmScoreStats(txt);
+    const acoustic = typeof c.logProb === 'number' ? c.logProb : (typeof c.avgLog === 'number' ? c.avgLog : -10);
+    return { ...c, lm: st.avg, lmTotal: st.total, lmChars: st.chars, finalScore: acoustic + lmWeight * st.total + lengthBonus * st.chars };
+  });
+  best.sort((a, b) => b.finalScore - a.finalScore);
+  const top = best[0];
+  return { text: top.text, conf: top.conf, lm: top.lm, finalScore: top.finalScore, source: top.source, alternatives: best.map((x) => ({ text: x.text, conf: x.conf, lm: x.lm, finalScore: x.finalScore })) };
 }
 
 function findWordSegments(rgb, sw, sh, box) {
@@ -494,6 +727,14 @@ function rotateRGB(rgb, sw, sh, angleDeg) {
 
 /** 旋转 90°：dir=1 顺时针，dir=-1 逆时针。 */
 function rotateRGB90(rgb, w, h, dir) {
+  if (dir === 2) {
+    const dst = new Uint8Array(rgb.length);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const si = (y * w + x) * 3, di = ((h - 1 - y) * w + (w - 1 - x)) * 3;
+      dst[di] = rgb[si]; dst[di + 1] = rgb[si + 1]; dst[di + 2] = rgb[si + 2];
+    }
+    return { rgb: dst, width: w, height: h };
+  }
   const dw = h, dh = w; const dst = new Uint8Array(dw * dh * 3);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const nx = dir === 1 ? (h - 1 - y) : y, ny = dir === 1 ? x : (w - 1 - x);
@@ -501,6 +742,49 @@ function rotateRGB90(rgb, w, h, dir) {
     dst[di] = rgb[si]; dst[di + 1] = rgb[si + 1]; dst[di + 2] = rgb[si + 2];
   }
   return { rgb: dst, width: dw, height: dh };
+}
+
+/** 行图预处理变体：对比度拉伸或局部二值化，用于低置信度行重识别。 */
+function lineVariant(rgb, w, h, mode) {
+  const n = w * h;
+  const lum = new Float32Array(n);
+  for (let i = 0; i < n; i++) lum[i] = 0.299 * rgb[i * 3] + 0.587 * rgb[i * 3 + 1] + 0.114 * rgb[i * 3 + 2];
+  const hist = new Uint32Array(256);
+  for (let i = 0; i < n; i++) hist[Math.max(0, Math.min(255, Math.round(lum[i])))]++;
+  const out = new Uint8Array(n * 3);
+  if (mode === 'contrast') {
+    const pick = (frac) => { let target = n * frac, cum = 0; for (let k = 0; k < 256; k++) { cum += hist[k]; if (cum >= target) return k; } return 255; };
+    const lo = pick(0.05), hi = pick(0.88);
+    const span = Math.max(24, hi - lo);
+    for (let i = 0; i < n; i++) {
+      const g = Math.max(0, Math.min(255, Math.round(((lum[i] - lo) / span) * 255)));
+      out[i * 3] = out[i * 3 + 1] = out[i * 3 + 2] = g;
+    }
+    return out;
+  }
+  // binary: local background threshold via integral image
+  const iw = w + 1;
+  const integral = new Float64Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    for (let x = 0; x < w; x++) {
+      rowSum += lum[y * w + x];
+      integral[(y + 1) * iw + x + 1] = integral[y * iw + x + 1] + rowSum;
+    }
+  }
+  const rad = Math.max(5, Math.round(h * 0.2));
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - rad), y1 = Math.min(h - 1, y + rad);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - rad), x1 = Math.min(w - 1, x + rad);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const bg = (integral[(y1 + 1) * iw + x1 + 1] - integral[y0 * iw + x1 + 1] - integral[(y1 + 1) * iw + x0] + integral[y0 * iw + x0]) / area;
+      const dark = lum[y * w + x] < bg - 26;
+      const v = dark ? 26 : 246;
+      const o = (y * w + x) * 3; out[o] = out[o + 1] = out[o + 2] = v;
+    }
+  }
+  return out;
 }
 
 function detectVertical(rgb, w, h) {
@@ -610,14 +894,51 @@ function refineLineBoxes(rgb, w, h, boxes, opts = {}) {
   return kept;
 }
 
-async function recognizeLine(ort, rgb, sw, sh, box, targetH) {
+async function recognizeLine(ort, rgb, sw, sh, box, targetH, opts = {}) {
   const recImg = cropResizeRGB(rgb, sw, sh, box, targetH);
-  const recData = recInput(recImg.rgb, recImg.width, recImg.height);
-  const recOut = await recSession.run({
-    [recSession.inputNames[0]]: new ort.Tensor('float32', recData, [1, 3, recImg.height, recImg.width]),
-  });
-  const dec = decodeRec(recOut[recSession.outputNames[0]], dictionary);
-  return { text: dec.text, conf: dec.conf, w: recImg.width, h: recImg.height };
+  const runRec = async (img) => {
+    const data = recInput(img.rgb, img.width, img.height);
+    const ro = await recSession.run({ [recSession.inputNames[0]]: new ort.Tensor('float32', data, [1, 3, img.height, img.width]) });
+    return ro[recSession.outputNames[0]];
+  };
+  const out = await runRec(recImg);
+  const dec = decodeRec(out, dictionary);
+  const cands = [];
+  const lineConf = dec.conf;
+  const addCand = (rawText, logProb, avgLog, source) => {
+    if (!rawText) return;
+    const text = postProcessText(rawText);
+    if (!text) return;
+    const existing = cands.find((c) => c.text === text);
+    if (!existing || logProb > existing.logProb) {
+      if (existing) { existing.raw = rawText; existing.logProb = logProb; existing.avgLog = avgLog; existing.source = source; }
+      else cands.push({ text, raw: rawText, conf: lineConf, logProb, avgLog, source });
+    }
+  };
+  const evaluateOut = (recOutput, tag) => {
+    const g = decodeRec(recOutput, dictionary);
+    addCand(g.text, g.logProb, g.logProb / Math.max(1, g.T), 'greedy' + tag);
+    if (opts.beam !== false && opts.lmWeight !== 0) {
+      const beams = decodeRecBeam(recOutput, dictionary, { beamWidth: opts.beamWidth || 6, topK: opts.topK || 6 });
+      for (const b of beams.slice(0, opts.beamCandidates || 6)) {
+        addCand(b.text, b.logProb, b.logProb / Math.max(1, b.T), 'beam' + tag);
+      }
+    }
+    return g;
+  };
+  evaluateOut(out, '');
+  // 低置信度行：尝试局部二值化 / 对比度拉伸变体，重新识别并按声学+语言模型统一重排
+  if (opts.lineVariants !== false && dec.conf < (typeof opts.variantConf === 'number' ? opts.variantConf : 0.86)) {
+    for (const mode of ['binary', 'contrast']) {
+      try {
+        const vRgb = lineVariant(recImg.rgb, recImg.width, recImg.height, mode);
+        const vOut = await runRec({ rgb: vRgb, width: recImg.width, height: recImg.height });
+        evaluateOut(vOut, ':' + mode);
+      } catch { /* 变体失败不影响主结果 */ }
+    }
+  }
+  const pick = chooseDecodeCandidate(cands, opts);
+  return { text: pick.text, conf: pick.conf, w: recImg.width, h: recImg.height, source: pick.source, alternatives: pick.alternatives };
 }
 
 async function runPipeline(ort, rgb, w, h, opts) {
@@ -647,11 +968,22 @@ async function runPipeline(ort, rgb, w, h, opts) {
   } else {
     refined = boxes.map((b) => ({ x0: Math.max(0, b.x0 - opts.padX), y0: Math.max(0, b.y0 - opts.padY), x1: Math.min(tw, b.x1 + opts.padX), y1: Math.min(th, b.y1 + opts.padY) }));
   }
+  refined = filterPageFragments(refined, tw, th);
+  let recovered = [];
+  if (opts.recoverMissed !== false) {
+    try { recovered = findMissedLineBoxes(detRgb, tw, th, refined, opts); } catch { recovered = []; }
+    if (recovered.length) {
+      // 只接受符合页面正文对齐的补检框，避免把对页碎片加回来
+      const combined = filterPageFragments(refined.concat(recovered), tw, th);
+      recovered = combined.filter((b) => b.recovered);
+      refined = combined;
+    }
+  }
   const sorted = rowSort(refined);
   const results = [];
   for (const box of sorted) {
     const t1 = Date.now();
-    let dec = await recognizeLine(ort, detRgb, tw, th, box, opts.targetHeight);
+    let dec = await recognizeLine(ort, detRgb, tw, th, box, opts.targetHeight, opts);
     let text = dec.text, conf = dec.conf;
     if (text && isAsciiWordless(text)) {
       const segs = findWordSegments(detRgb, tw, th, box);
@@ -659,7 +991,7 @@ async function runPipeline(ort, rgb, w, h, opts) {
         const parts = []; let csum = 0, cn = 0;
         for (const s of segs) {
           const sub = { x0: s.x0, y0: box.y0, x1: s.x1, y1: box.y1 };
-          const r = await recognizeLine(ort, detRgb, tw, th, sub, opts.targetHeight);
+          const r = await recognizeLine(ort, detRgb, tw, th, sub, opts.targetHeight, opts);
           if (!r.text) { parts.length = 0; break; }
           parts.push(r.text); csum += r.conf * r.text.length; cn += r.text.length;
         }
@@ -667,7 +999,9 @@ async function runPipeline(ort, rgb, w, h, opts) {
       }
     }
     text = postProcessText(text);
-    results.push({ text, conf: +conf.toFixed(3), box, w: dec.w, h: dec.h, ms: Date.now() - t1 });
+    const item = { text, conf: +conf.toFixed(3), box, w: dec.w, h: dec.h, ms: Date.now() - t1 };
+    if (opts.debugCandidates && Array.isArray(dec.alternatives)) item.alts = dec.alternatives.slice(0, 6).map((a) => ({ t: a.text, c: +(+a.conf).toFixed(3), lm: +(+a.lm).toFixed(2), f: +(+a.finalScore).toFixed(3) }));
+    results.push(item);
   }
   const lines = results.filter((r) => r.conf >= opts.minConf && r.text);
   let csum = 0, cn = 0, chars = 0;
@@ -684,6 +1018,7 @@ async function runPipeline(ort, rgb, w, h, opts) {
     comps: comps.length,
     boxes: boxes.length,
     refined: refined.length,
+    recovered: recovered.length,
   };
 }
 
@@ -693,21 +1028,24 @@ async function runPipeline(ort, rgb, w, h, opts) {
  */
 function orientationScore(r) {
   const chars = r.chars || 0, conf = r.conf || 0;
-  return chars * (0.4 + conf);
+  return chars * (0.4 + conf) + 12 * lmScoreText(r.text || '');
 }
 
 async function recognizeHandwriting(image, options = {}) {
   const opts = { ...DEFAULTS, ...(options || {}) };
   const ort = await ensureModels();
   const { rgb, width, height } = imageToRGB(image);
-  const tryBothSpins = async (labelBase) => {
+  const tryRotation = async (dir) => {
+    try {
+      const rot = rotateRGB90(rgb, width, height, dir);
+      const res = await runPipeline(ort, rot.rgb, rot.width, rot.height, { ...opts, orientation: 0, deskew: true });
+      return { ...res, orientation: dir === 1 ? 270 : dir === -1 ? 90 : 180, spinDir: dir };
+    } catch (e) { return { text: '', conf: 0, chars: 0, lines: [], error: String(e && e.message || e) }; }
+  };
+  const tryBothSpins = async () => {
     const cands = [];
     for (const dir of [1, -1]) {
-      const rot = rotateRGB90(rgb, width, height, dir);
-      try {
-        const res = await runPipeline(ort, rot.rgb, rot.width, rot.height, { ...opts, orientation: 0, deskew: true });
-        cands.push({ ...res, orientation: dir === 1 ? 270 : 90, spinDir: dir });
-      } catch (e) { cands.push({ text: '', conf: 0, chars: 0, lines: [], error: String(e && e.message || e) }); }
+      cands.push(await tryRotation(dir));
     }
     cands.sort((a, b) => orientationScore(b) - orientationScore(a));
     return cands[0];
@@ -719,11 +1057,17 @@ async function recognizeHandwriting(image, options = {}) {
   }
   const first = await runPipeline(ort, rgb, width, height, opts);
   // 空白页/侧边残页可能只有少量侧向文字：首次结果字符很少时再尝试 ±90° 旋转并择优
+  let best = first;
   if (allowOrient && first.chars < 16) {
     const spun = await tryBothSpins();
-    if (orientationScore(spun) > orientationScore(first)) return spun;
+    if (orientationScore(spun) > orientationScore(best)) best = spun;
   }
-  return first;
+  // 倒置拍摄：首次结果置信度偏低时尝试 180° 旋转并择优
+  if (allowOrient && best.conf < 0.62) {
+    const flipped = await tryRotation(2);
+    if (orientationScore(flipped) > orientationScore(best)) best = flipped;
+  }
+  return best;
 }
 module.exports = {
   DEFAULTS,
@@ -735,6 +1079,15 @@ module.exports = {
   rowSort,
   cropResizeRGB,
   decodeRec,
+  logAdd,
+  decodeRecBeam,
+  loadLexicon,
+  lmScoreStats,
+  lmScoreText,
+  chooseDecodeCandidate,
+  lineVariant,
+  filterPageFragments,
+  findMissedLineBoxes,
   findWordSegments,
   isAsciiWordless,
   postProcessText,

@@ -29,6 +29,7 @@ test('handwriting OCR resources are bundled in helper/hw-ocr', () => {
     ['models/PP-OCRv5_mobile_rec.onnx', 1000000],
     ['models/PP-OCRv5_mobile_rec.dict.json', 50000],
     ['common-chars.txt', 5000],
+    ['lexicon.txt.gz', 50000],
   ];
   for (const [rel, minBytes] of files) {
     const full = path.join(base, rel);
@@ -97,7 +98,8 @@ test('decodeRec implements CTC greedy decode with blank skip, dedupe and confide
   const out = Hw.decodeRec({ dims: [1, T, C], data }, ['a', 'b', 'c', ' ']);
   assert.equal(out.text, 'ab c');
   assert.ok(Math.abs(out.conf - (0.9 + 0.7 + 0.6 + 0.9) / 4) < 1e-6);
-  assert.deepEqual(Hw.decodeRec(null, ['a']), { text: '', conf: 0 });
+  assert.deepEqual(Hw.decodeRec(null, ['a']), { text: '', conf: 0, logProb: -Infinity, T: 0 });
+  assert.ok(Number.isFinite(out.logProb) && out.T === T);
 });
 
 test('cropResizeRGB clamps crop bounds and outputs target height', () => {
@@ -159,7 +161,9 @@ test('postProcessText cleans spacing, stray dots and common handwriting confusio
   assert.equal(Hw.postProcessText('氢化锌压敏电阻以氢化锌为主要材料'), '氧化锌压敏电阻以氧化锌为主要材料');
   assert.equal(Hw.postProcessText('接规电阻测试原理'), '接地电阻测试原理');
   assert.equal(Hw.postProcessText('电医极处干平经的区'), '电压极处于平缓的区');
-  assert.equal(Hw.postProcessText('地奏到约3a.深度范围内.的土壤'), '地奏到约3a深度范围内的土壤');
+  assert.equal(Hw.postProcessText('地奏到约3a.深度范围内.的土壤'), '地表到约3a深度范围内的土壤');
+  assert.equal(Hw.postProcessText('楼地网的设计，冲击然验中高阳态'), '接地网的设计，冲击实验中高阻态');
+  assert.equal(Hw.postProcessText('楼地面保持原样'), '楼地面保持原样');
   assert.equal(Hw.postProcessText('实验 名称   压敏电阻'), '实验名称压敏电阻');
   assert.equal(Hw.postProcessText('这是正常的印刷文字，不需要修改。'), '这是正常的印刷文字，不需要修改。');
   assert.equal(Hw.postProcessText('第一行\n第二行'), '第一行\n第二行');
@@ -210,4 +214,94 @@ test('mergeBoxes does not merge vertically-overlapping different lines', () => {
   const a = { x0: 0, y0: 0, x1: 100, y1: 40, area: 4000 };
   const b = { x0: 0, y0: 20, x1: 200, y1: 80, area: 12000 };
   assert.equal(Hw.mergeBoxes([a, b], 1, 1).length, 2);
+});
+
+test('CTC prefix beam search, lexicon LM scoring and candidate rerank work', () => {
+  const T = 6, C = 5;
+  const data = new Float32Array(T * C).fill(0.01);
+  const put = (t, cls, prob) => { data[t * C + cls] = prob; };
+  put(0, 1, 0.9); put(1, 1, 0.8); put(2, 0, 0.95); put(3, 2, 0.7); put(4, 4, 0.6); put(5, 3, 0.9);
+  const beams = Hw.decodeRecBeam({ dims: [1, T, C], data }, ['a', 'b', 'c', ' '], { beamWidth: 6, topK: 5 });
+  assert.ok(beams.length >= 2);
+  assert.equal(beams[0].text, 'ab c');
+  assert.ok(Number.isFinite(beams[0].logProb) && beams[0].T === T);
+  assert.ok(beams.some((b) => b.text === 'abc'));
+  assert.ok(Math.abs(Math.exp(Hw.logAdd(Math.log(0.3), Math.log(0.5))) - 0.8) < 1e-9);
+
+  const lex = Hw.loadLexicon();
+  assert.ok(lex.scores.size > 20000);
+  assert.ok(lex.maxLen >= 2 && lex.maxLen <= 4);
+  const good = Hw.lmScoreStats('压敏电阻冲击实验');
+  const bad = Hw.lmScoreStats('玉敏电阻冲中实验');
+  assert.ok(good.total > bad.total);
+  assert.ok(Number.isFinite(Hw.lmScoreText('接地电阻测试仪')));
+  const pick = Hw.chooseDecodeCandidate([
+    { text: '压敏电阻冲击实验', logProb: -5, conf: 0.8 },
+    { text: '玉敏电阻冲中实验', logProb: -4.9, conf: 0.8 },
+  ], { lmWeight: 0.05, lengthBonus: 0.28 });
+  assert.equal(pick.text, '压敏电阻冲击实验');
+});
+
+test('rotateRGB90 supports 180-degree rotation and lineVariant preprocesses lines', () => {
+  const rgb = new Uint8Array([255,0,0, 0,255,0, 0,0,255,  0,255,255, 255,0,255, 255,255,0]);
+  const r180 = Hw.rotateRGB90(rgb, 3, 2, 2);
+  assert.equal(r180.width, 3); assert.equal(r180.height, 2);
+  assert.deepEqual(Array.from(r180.rgb.slice(0, 3)), [255,255,0]);
+  assert.deepEqual(Array.from(r180.rgb.slice(-3)), [255,0,0]);
+
+  const w = 24, h = 8; const line = new Uint8Array(w * h * 3).fill(235);
+  for (let y = 2; y < 6; y++) for (let x = 4; x < 20; x++) {
+    const i = (y * w + x) * 3; line[i] = 30; line[i + 1] = 30; line[i + 2] = 30;
+  }
+  const contrast = Hw.lineVariant(line, w, h, 'contrast');
+  const binary = Hw.lineVariant(line, w, h, 'binary');
+  assert.equal(contrast.length, w * h * 3);
+  assert.equal(binary.length, w * h * 3);
+  const mid = ((4 * w) + 10) * 3;
+  assert.ok(contrast[mid] < 80);
+  assert.ok(binary[mid] <= 30);
+  assert.ok(binary[0] >= 240);
+});
+
+test('filterPageFragments removes off-page marginal fragments but keeps left-aligned short lines', () => {
+  const w = 960, h = 1280;
+  const boxes = [
+    { x0: 130, y0: 100, x1: 880, y1: 150 },
+    { x0: 130, y0: 200, x1: 885, y1: 250 },
+    { x0: 130, y0: 300, x1: 870, y1: 350 },
+    { x0: 130, y0: 400, x1: 440, y1: 440 },
+    { x0: 600, y0: 10, x1: 680, y1: 40 },
+    { x0: 10, y0: 300, x1: 70, y1: 330 },
+  ];
+  const kept = Hw.filterPageFragments(boxes, w, h);
+  assert.equal(kept.length, 4);
+  assert.ok(kept.every((b) => b.x0 >= 130));
+  assert.ok(kept.some((b) => b.x1 === 440));
+});
+
+test('findMissedLineBoxes recovers an undetected text line and ignores ruled dots and top edge ink', () => {
+  const w = 400, h = 300; const rgb = new Uint8Array(w * h * 3).fill(238);
+  const rect = (x0, y0, x1, y1, v = 30) => {
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const i = (y * w + x) * 3; rgb[i] = v; rgb[i + 1] = v; rgb[i + 2] = v;
+    }
+  };
+  // existing detection boxes (with text) at y=40..80 and y=200..240
+  rect(30, 45, 370, 78); rect(30, 205, 370, 238);
+  // undetected line at y=130..156: discrete strokes so it resembles glyphs
+  for (let x = 40; x < 340; x += 8) rect(x, 130, x + 4, 156);
+  // dotted ruled line at y=270 (areas below 14 px must be ignored)
+  for (let x = 20; x < 380; x += 12) rect(x, 270, x + 2, 272, 60);
+  // top-edge ink at y=6..24 should not be recovered
+  for (let x = 40; x < 340; x += 8) rect(x, 6, x + 4, 24);
+  const boxes = [
+    { x0: 28, y0: 43, x1: 372, y1: 80 },
+    { x0: 28, y0: 203, x1: 372, y1: 240 },
+  ];
+  const found = Hw.findMissedLineBoxes(rgb, w, h, boxes);
+  assert.equal(found.length, 1);
+  assert.ok(found[0].y0 >= 125 && found[0].y0 <= 132, 'y0=' + found[0].y0);
+  assert.ok(found[0].y1 >= 155 && found[0].y1 <= 162, 'y1=' + found[0].y1);
+  assert.ok(found[0].x0 <= 42 && found[0].x1 >= 340);
+  assert.equal(found[0].recovered, true);
 });

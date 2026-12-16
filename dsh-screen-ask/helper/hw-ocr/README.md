@@ -11,5 +11,7 @@
 - `common-chars.txt`
   - 来源：通用规范汉字表常用字 3500 字，整理自 GitHub 仓库 `shengdoushi/common-standard-chinese-characters-table`（https://github.com/shengdoushi/common-standard-chinese-characters-table）。
   - 用途：仅用于本地判断 Windows OCR 结果中罕见字/乱码比例，从而决定是否启用手写 OCR 回退；不参与识别解码。
+- `lexicon.txt.gz`
+  - 来源：从 jieba 中文分词项目词典（https://github.com/fxsjy/jieba，MIT License）选取约 2.4 万高频多字词与常用单字，并补充少量实验手写领域词及权重后压缩为 gzip；用于本地 CTC 候选的语言模型重排，不作为云端词典服务。
 
 运行时只从本目录加载上述文件，不发起网络请求；识别过程完全在本机完成，不上传图片或识别结果。

@@ -120,7 +120,7 @@ button:disabled { cursor: default; }
   box-shadow: 4px 4px 0 rgba(10, 11, 12, 0.82), 0 0 0 1.5px rgba(246, 241, 230, 0.24);
   user-select: text;
 }
-.main { max-height: 470px; overflow-y: auto; overflow-x: hidden; padding: 11px 12px 12px; scrollbar-width: thin; scrollbar-color: rgba(10, 11, 12, 0.35) transparent; }
+.main { max-height: 470px; overflow-y: auto; overflow-x: hidden; padding: 0 12px 12px; scrollbar-width: thin; scrollbar-color: rgba(10, 11, 12, 0.35) transparent; }
 .main::-webkit-scrollbar { width: 7px; }
 .main::-webkit-scrollbar-thumb { background: rgba(10, 11, 12, 0.30); border-radius: 10px; }
 .main::-webkit-scrollbar-track { background: transparent; }
@@ -183,7 +183,7 @@ button:disabled { cursor: default; }
 .head {
   position: sticky; top: 0; z-index: 6;
   display: flex; flex-wrap: nowrap; align-items: center; gap: 5px; min-height: 24px;
-  margin: -11px -12px 8px; padding: 10px 12px 8px;
+  margin: 0 -12px 8px; padding: 10px 12px 8px;
   background: var(--paper);
   border-bottom: 1.5px dashed rgba(10, 11, 12, 0.22);
 }

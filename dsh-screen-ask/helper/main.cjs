@@ -23,6 +23,7 @@ const {
 } = require('./file-source.cjs');
 const ReaderModel = require('./reader-model.cjs');
 const FilePick = require('./file-pick.cjs');
+const HandwritingOcr = require('./handwriting-ocr.cjs');
 
 const BUBBLE_WIDTH = 512;
 const BUBBLE_HEIGHT = 72;
@@ -1198,7 +1199,7 @@ function runOcrFile(filePath) {
   });
 }
 
-async function recognizeImage(image) {
+async function recognizeWindowsOcr(image) {
   let img = image;
   let { width, height } = img.getSize();
   if (!width || !height) throw new HelperError('CAPTURE_FAILED', '图像为空，无法识别。');
@@ -1268,6 +1269,36 @@ async function recognizeImage(image) {
   }
   if (!any) throw new HelperError('OCR_NO_TEXT', '未在所选区域识别到文字，请重新框选更清晰的区域。');
   return lines.join('\n');
+}
+
+async function recognizeImage(image) {
+  let windowsText = '';
+  let windowsError = null;
+  try {
+    windowsText = await recognizeWindowsOcr(image);
+  } catch (error) {
+    const err = normalizeError(error);
+    if (err.code === 'CAPTURE_FAILED') throw err;
+    windowsError = err;
+  }
+  if (HandwritingOcr.needsHandwritingFallback(windowsText, { ocrError: windowsError ? windowsError.code : '' })) {
+    try {
+      const hw = await HandwritingOcr.recognizeHandwriting(image);
+      if (hw && hw.text && isMeaningfulOcrText(hw.text)) {
+        log('本地手写识别回退成功', 'lines=' + hw.lines.length, 'chars=' + Array.from(hw.text.replace(/\s+/g, '')).length,
+          'conf=' + hw.conf, 'ms=' + hw.totalMs, 'detMs=' + hw.detMs, 'windowsError=' + (windowsError ? windowsError.code : 'NONE'));
+        return hw.text;
+      }
+      log('本地手写识别未得到有效文字', 'lines=' + (hw && hw.lines ? hw.lines.length : 0), 'comps=' + (hw ? hw.comps : 0),
+        'ms=' + (hw ? hw.totalMs : 0), 'windowsError=' + (windowsError ? windowsError.code : 'NONE'));
+    } catch (error) {
+      const err = normalizeError(error);
+      log('本地手写识别不可用', 'code=' + err.code, 'message=' + String(err.message).slice(0, 120));
+    }
+  }
+  if (windowsError) throw windowsError;
+  if (!windowsText.trim()) throw new HelperError('OCR_NO_TEXT', '未在所选区域识别到文字，请重新框选更清晰的区域。');
+  return windowsText;
 }
 
 // ------------------------------ IPC ------------------------------

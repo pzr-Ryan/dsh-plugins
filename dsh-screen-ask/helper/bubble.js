@@ -1816,6 +1816,10 @@
     const font = ReaderModel ? ReaderModel.clampReaderFont(state.readerFontSize) : 16;
     readerHeadEl.textContent = '';
     readerHeadEl.appendChild(button('返回浮窗', 'btn small reader-back', () => closeReader(), '返回浮窗卡片（Esc）'));
+    const grip = make('span', 'reader-grip');
+    grip.setAttribute('aria-hidden', 'true');
+    grip.title = state.reader.fill ? '铺满模式下不可拖动，点击「还原」后可拖动' : '按住标题栏空白处拖动窗口';
+    readerHeadEl.appendChild(grip);
     readerHeadEl.appendChild(make('span', 'reader-title', '大屏阅读'));
     const tag = make('span', 'tag' + (engine === 'harness' ? ' harness' : '') + (engine !== 'official' && engine !== 'harness' ? ' custom' : ''));
     tag.appendChild(make('span', 'dot'));

@@ -187,6 +187,7 @@ let windowMode = 'expanded'; // 'expanded' | 'idle'
 let idleDrag = null; // { timer, startCursor, startBounds, moved, last }：待机悬浮球拖拽（主进程轮询全局光标，避免跨 DPI 坐标误差）
 // 大屏阅读：打开期间 { fill, saved: { height, right, bottom, displayId } }；关闭时还原浮窗位置。
 let reader = null;
+let lastReaderBounds = null; // 上次关闭/还原前的大屏舒适窗口位置（仅本次运行有效）
 let quitting = false;
 
 function positionBubble(display, width = BUBBLE_WIDTH, height = BUBBLE_HEIGHT) {
@@ -272,6 +273,7 @@ function createBubble() {
   bubble.on('closed', () => { stopIdleDrag(); reader = null; bubble = null; });
   bubble.on('moved', () => {
     if (!bubble || bubble.isDestroyed()) return;
+    if (reader) return; // 大屏阅读期间窗口移动不参与浮窗底部锚点
     const b = bubble.getBounds();
     bubbleBottom = b.y + b.height;
   });
@@ -397,11 +399,42 @@ function readerDisplay(saved) {
   return screen.getPrimaryDisplay();
 }
 
+/** 把大屏舒适窗口矩形限制在当前所在显示器的工作区内，尺寸超出时收缩到屏幕大小。 */
+function fitReaderBounds(bounds) {
+  const source = bounds && typeof bounds === 'object' ? bounds : {};
+  const raw = {
+    x: Math.round(Number(source.x) || 0),
+    y: Math.round(Number(source.y) || 0),
+    width: Math.max(1, Math.round(Number(source.width) || 1)),
+    height: Math.max(1, Math.round(Number(source.height) || 1)),
+  };
+  const display = screen.getDisplayMatching(raw);
+  const area = display.workArea;
+  const width = Math.min(raw.width, Math.max(1, area.width));
+  const height = Math.min(raw.height, Math.max(1, area.height));
+  const x = Math.min(area.x + area.width - width, Math.max(area.x, raw.x));
+  const y = Math.min(area.y + area.height - height, Math.max(area.y, raw.y));
+  return { x: Math.round(x), y: Math.round(y), width, height };
+}
+
 function applyReaderBounds(fill) {
   if (!bubble || bubble.isDestroyed() || !reader) return null;
-  const display = readerDisplay(reader.saved);
-  const bounds = ReaderModel.computeReaderBounds(display.workArea, { fill: fill === true, pad: 16 });
-  try { bubble.setBounds({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height }); } catch { /* ignore */ }
+  const current = bubble.getBounds();
+  let bounds;
+  if (fill === true) {
+    if (!reader.comfortBounds) reader.comfortBounds = fitReaderBounds(current);
+    const display = screen.getDisplayMatching(current);
+    bounds = ReaderModel.computeReaderBounds(display.workArea, { fill: true, pad: 16 });
+  } else {
+    const candidate = reader.comfortBounds || lastReaderBounds;
+    if (candidate) bounds = fitReaderBounds(candidate);
+    else {
+      const display = readerDisplay(reader.saved);
+      bounds = ReaderModel.computeReaderBounds(display.workArea, { fill: false, pad: 16 });
+    }
+    reader.comfortBounds = { ...bounds };
+  }
+  try { bubble.setBounds({ x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) }); } catch { /* ignore */ }
   return bounds;
 }
 
@@ -411,8 +444,10 @@ function openReaderWindow(options) {
   if (!reader) {
     const b = bubble.getBounds();
     const display = screen.getDisplayMatching(b);
+    const comfortBounds = lastReaderBounds ? fitReaderBounds(lastReaderBounds) : ReaderModel.computeReaderBounds(display.workArea, { fill: false, pad: 16 });
     reader = {
       fill,
+      comfortBounds,
       saved: {
         height: b.height,
         right: b.x + b.width,
@@ -435,6 +470,10 @@ function openReaderWindow(options) {
 function closeReaderWindow() {
   if (!reader) return { ok: false };
   const saved = reader.saved;
+  if (bubble && !bubble.isDestroyed()) {
+    if (!reader.fill) lastReaderBounds = fitReaderBounds(bubble.getBounds());
+    else if (reader.comfortBounds) lastReaderBounds = fitReaderBounds(reader.comfortBounds);
+  }
   reader = null;
   if (bubble && !bubble.isDestroyed()) {
     const restoreHeight = Math.max(BUBBLE_HEIGHT, Math.min(BUBBLE_MAX_HEIGHT, Math.round(Number(saved.height) || BUBBLE_HEIGHT)));
@@ -1053,7 +1092,9 @@ ipcMain.handle('app:reader-close', () => closeReaderWindow());
 
 ipcMain.handle('app:reader-fill', (_event, fill) => {
   if (!bubble || bubble.isDestroyed() || !reader) return { ok: false };
-  reader.fill = fill === true;
+  const nextFill = fill === true;
+  if (nextFill && !reader.fill) reader.comfortBounds = fitReaderBounds(bubble.getBounds());
+  reader.fill = nextFill;
   const bounds = applyReaderBounds(reader.fill);
   relayToRenderer('reader:event', { type: 'reader:fill', fill: reader.fill, bounds });
   return { ok: true, fill: reader.fill, bounds };

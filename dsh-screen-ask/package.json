@@ -1,7 +1,7 @@
 {
   "name": "dsh-screen-ask",
-  "version": "0.4.0",
-  "description": "识屏搜索：框选/全屏/点击桌面或资源管理器文件读取，本地 Windows OCR 与手写 OCR 回退、文件解析，DeepSeek 官网、Harness 或自定义渠道联网解答，支持大屏阅读与结果追问。罗小黑风格浮窗。",
+  "version": "0.5.0",
+  "description": "识屏搜索：框选/全屏/点击桌面或资源管理器文件读取，本地 OCR 与 PP-OCRv5 手写 OCR 回退、文件解析，DeepSeek 官网、Harness 或自定义渠道联网解答，支持大屏阅读与结果追问。罗小黑风格浮窗。",
   "icon": "assets/icon.svg",
   "type": "module",
   "main": "src/index.js",

@@ -1,12 +1,15 @@
 # 本地手写 OCR 资源说明
 
-本目录包含纯本地离线文字识别所需的最小运行时与模型，仅在 Windows OCR 不可用或识别文字过少时启用。
+本目录包含纯本地离线文字识别所需的最小运行时、模型与常用字表，仅在 Windows OCR 不可用或识别结果明显不可信时启用。
 
 - `runtime/ort.wasm.min.mjs`、`runtime/ort-wasm-simd-threaded.mjs`、`runtime/ort-wasm-simd-threaded.wasm`
   - 来源：onnxruntime-web 1.31.1（npm 包 `onnxruntime-web`），Microsoft / ONNX Runtime 项目。
   - 许可：MIT License（https://github.com/microsoft/onnxruntime）。
-- `models/ch_PP-OCRv4_det_infer.onnx`、`models/ch_PP-OCRv4_rec_infer.onnx`、`models/ppocr_keys_v1.txt`
-  - 来源：PaddleOCR PP-OCRv4 中文检测 / 识别推理模型与字典，版本取自 npm 包 `@gutenye/ocr-models@1.4.2`。
+- `models/PP-OCRv5_mobile_det.onnx`、`models/PP-OCRv5_mobile_rec.onnx`、`models/PP-OCRv5_mobile_rec.dict.json`
+  - 来源：PaddleOCR PP-OCRv5 移动版中文/中英文检测与识别推理模型及字典（ONNX 版本），取自 Hugging Face 仓库 `nakamura196/ppocrv5-mobile-web-onnx`（https://huggingface.co/nakamura196/ppocrv5-mobile-web-onnx，由官方模型经 paddle2onnx 转换）。
   - 许可：Apache License 2.0（https://github.com/PaddlePaddle/PaddleOCR）。
+- `common-chars.txt`
+  - 来源：通用规范汉字表常用字 3500 字，整理自 GitHub 仓库 `shengdoushi/common-standard-chinese-characters-table`（https://github.com/shengdoushi/common-standard-chinese-characters-table）。
+  - 用途：仅用于本地判断 Windows OCR 结果中罕见字/乱码比例，从而决定是否启用手写 OCR 回退；不参与识别解码。
 
-运行时只从本目录加载上述文件，不发起网络请求，也不会上传识别结果之外的任何内容。
+运行时只从本目录加载上述文件，不发起网络请求；识别过程完全在本机完成，不上传图片或识别结果。

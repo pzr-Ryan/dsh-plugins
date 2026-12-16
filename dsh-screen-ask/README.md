@@ -2,7 +2,7 @@
 
 DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌面区域，或在桌面/资源管理器中直接点击本地文件 → 本地 OCR/手写 OCR 回退/文件解析 → 联网搜索并给出带来源的解答**。支持在大屏阅读器中阅读长答案，并可在结果后继续追问；内置 DeepSeek 官网、DeepSeek Harness 渠道，也可自建 Anthropic/OpenAI 兼容搜索渠道。浮窗空闲后会缩小成星月夜悬浮球，罗小黑趴在球上眨眼/打哈欠。
 
-> 当前版本：`0.4.0`，适配 DSH `^0.3.0-rc.2`，仅支持 Windows 10/11 x64。
+> 当前版本：`0.5.0`，适配 DSH `^0.3.0-rc.2`，仅支持 Windows 10/11 x64。
 
 ## 功能特性
 
@@ -11,7 +11,7 @@ DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌�
   - 选中后自动解析并进入解答流程，支持纯文本/代码/Markdown（自动识别 UTF-8/BOM、UTF-16LE、GBK/GB18030）、`docx`、`xlsx`、`pdf`（逐页渲染后本地 OCR，最多前 `file.maxPdfPages` 页）以及图片（PNG/JPEG 直接复用 OCR 与图像分析，其他图片格式先转换）。
   - 点击位置由一次性运行的本机 PowerShell/C# 解析脚本识别（不常驻后台、不记录键鼠）；文件路径只在本地用于读取，不发送给模型、不写入审计，结果卡仅显示文件名等信息。
   - 旧版 `.doc`/`.xls`/`.ppt` 不支持，请另存为新格式；单个文件大小、文本长度、PDF 页数均有后台限额，解析在本地完成，内容按 `maxOcrChars` 截断后才会发送给模型。
-- **本地 OCR 与手写识别回退**：优先使用 Windows 自带的 `Windows.Media.Ocr`（默认 `zh-Hans-CN`），对选区做放大/分块/去重后再识别。当 Windows OCR 未识别到文字、有效字符过少、原有可用性评估建议改用图像，或 OCR 出错时，自动启用插件内置的本地手写 OCR 模型（PP-OCRv4 中文检测/识别 + ONNX Runtime Web WASM，无需联网）再判断一次；识别出有效文字后直接填入可编辑的「识别原文」并继续按文字解答，文字模式与图像/综合模式规则保持不变。手写识别不新增按钮、模式或快捷键，全程本地运行、没有额外 API 费用；仍无法识别时沿用原提示/图像分析逻辑。首次启用模型约 1–2 秒、之后热启动约 1 秒内。
+- **本地 OCR 与手写识别回退**：优先使用 Windows 自带的 `Windows.Media.Ocr`（默认 `zh-Hans-CN`），对选区做放大/分块/去重后再识别。当 Windows OCR 未识别到文字、有效字符过少、原有可用性评估建议改用图像、OCR 出错，或识别结果含较多非常用字/明显乱码（按 3500 常用字集合计算罕见字比例）时，自动启用插件内置的本地手写 OCR（PP-OCRv5 移动版中英文检测/识别模型 + ONNX Runtime Web WASM，无需联网）再判断一次。手写 OCR 会自动：估算倾斜角并纠偏（±10° 内）、对侧拍/竖拍图自动尝试顺时针/逆时针 90° 旋转并按识别质量择优（空白页或侧边残页在首轮文字很少时也会重试旋转）、保守合并检测框并用墨迹投影紧裁每一行（过滤点状横线/小噪点）、清理多余空格/点号并对常见手写错字做保守纠错、英文行按词间空白补空格。识别出有效文字后直接填入可编辑的「识别原文」并继续按文字解答，文字模式与图像/综合模式规则保持不变。手写识别不新增按钮、模式或快捷键，全程本地运行、没有额外 API 费用；仍无法识别时沿用原提示/图像分析逻辑。小图/合成样张约 0.6–1.2 秒，整页实拍约 1.5–4 秒（侧拍两方向择优约 4–7 秒），首次调用含模型加载约 1–2 秒。识别结果只是辅助，错字仍可在「识别原文」中编辑。
 - **文字 / 图像 / 综合三种方向**：浮窗上的方向键可选「综合」「文字」「图像」。综合模式下文字为空或字少且无明显含义时，自动把选区截图作为图像发送；文字模式只发 OCR 文本；图像模式只发截图。
 - **短词提问优化**：仅文字截图/文字解答路径下，去除空白标点后有效字符为 1–2 个时，自动补全宽泛语境（如「X 是什么、含义、用途、怎么做」）再搜索，不增加搜索/模型调用次数；综合模式字少且无明显含义时仍按原规则转为图像搜索。文字路径下若搜索未返回来源但模型给出了答案，会标注为基于模型知识回答。
 - **搜索渠道**：
@@ -35,7 +35,7 @@ DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌�
 
 - Windows 10/11 x64（依赖 `Windows.Media.Ocr`、Windows PowerShell 5.1 与 Electron 助手窗口；PDF 解析使用系统自带的 `Windows.Data.Pdf`）。
 - DSH 桌面端 `0.3.0-rc.2` 或兼容的 `^0.3.0-rc.2` 版本。
-- OCR 需系统安装中文 OCR 语言包（本机验证为 `zh-Hans-CN`）；本地手写 OCR 所需的 ONNX Runtime Web WASM 与 PP-OCRv4 模型已随插件打包（位于 `helper/hw-ocr/`，约 30.5 MB），无需额外安装 Python 或 npm 依赖。
+- OCR 需系统安装中文 OCR 语言包（本机验证为 `zh-Hans-CN`）；本地手写 OCR 所需的 ONNX Runtime Web WASM、PP-OCRv5 移动版模型、字典与常用字表已随插件打包（位于 `helper/hw-ocr/`，约 36.4 MB），无需额外安装 Python 或 npm 依赖。
 - 助手进程使用本机 `$DSH_HOME/electron/electron.exe`（DSH 运行时自带的 Electron）。
 - DeepSeek 官网渠道需要已登录 DeepSeek 账号，或通过配置的 API Key 环境变量（默认 `DEEPSEEK_API_KEY`）提供凭据；Harness 渠道默认使用当前 DSH 的默认模型与搜索配置；自定义渠道需要在其配置的 API Key 环境变量中提供密钥（留空环境变量名则不发鉴权头）。
 
@@ -125,7 +125,7 @@ pnpm add link:<绝对路径>\dsh-plugins\dsh-screen-ask
 - UAC/锁屏等安全桌面无法截图；独占全屏或 DRM 受保护内容可能截到黑屏；管理员权限窗口无法被未提权的 DSH 悬浮窗覆盖/截取。
 - 不持久化 OCR 文本、答案历史与追问线程；大屏阅读的字号会保存，阅读位置不保存。
 - 图像分析需要所选渠道的模型支持视觉输入；如 Harness 默认模型不支持图片，会提示切换到其他渠道。
-- 本地手写 OCR 为离线轻量模型：首次调用需加载约 30 MB 运行时/模型（约 1–2 秒，运行期内存约增加 100–300 MB），仅作 Windows OCR 不可用时的补充判断；对非常小、密集、潦草的手写或大图缩放过多的内容识别率有限，英文可能出现个别错字，识别结果可在「识别原文」中编辑后再解答。
+- 本地手写 OCR 为离线轻量模型：运行时/模型约 36 MB（加载约 1–2 秒，运行期内存约增加 100–300 MB），仅作 Windows OCR 不可用或结果明显不可信时的补充判断。PP-OCRv5 移动版对工整手写有明显提升，但仍对非常小、密集、潦草的手写、强阴影/折痕/纸面横线、多栏或跨页内容以及手绘图表/公式符号识别有限；置信度不等于准确率，常见错字纠错只覆盖少量高置信词对，未覆盖的错字与数字/单位误差仍可能出现，英文也可能有个别字母错误，请在「识别原文」中编辑后再解答。
 
 ## 目录结构
 
@@ -157,15 +157,15 @@ dsh-screen-ask/
 |   ├── file-pick.cjs        # 点击选取文件：解析脚本输出校验/坐标换算/提示文案/浮层布局
 |   ├── filepick.html / filepick.css / filepick.js / filepick-preload.cjs # 点击选取浮层
 |   ├── point-resolve.ps1    # 一次性解析点击位置对应文件的 PowerShell/C# 脚本
-|   ├── handwriting-ocr.cjs  # 本地手写 OCR 回退：图像预处理/检测/识别/英文分词
-|   ├── hw-ocr/              # 打包的 ONNX Runtime Web WASM 运行时与 PP-OCRv4 模型/字典（离线）
+|   ├── handwriting-ocr.cjs  # 本地手写 OCR 回退：去斜/方向检测/检测切行/识别/纠错/英文分词
+|   ├── hw-ocr/              # 打包的 ONNX Runtime Web WASM 运行时、PP-OCRv5 移动版模型/字典与常用字表（离线）
 |   ├── overlay.html / overlay.js            # 框选遮罩
 |   ├── vision.cjs / ocr.ps1                 # 截图评估与 Windows.Media.Ocr
 |   ├── pdf-render.ps1 / image-convert.ps1   # PDF 页渲染与图片格式转换
 |   ├── idle/                 # 星月夜球 + 罗小黑待机/眨眼/打哈欠帧
 |   └── xiaohei.png           # 浮窗头像
 ├── lib/client.js             # DSH 设置页（识屏搜索配置表单，含自定义渠道卡片）
-├── test/                     # node:test 单元测试（188 项）
+├── test/                     # node:test 单元测试（194 项）
 ├── scripts/                  # 开发/验证脚本与 GitHub 同步脚本
 ├── design/                   # 设计预览、生成帧脚本与原始素材
 └── .gitignore
@@ -184,14 +184,14 @@ dsh-screen-ask/
 ## 开发与测试
 
 ```powershell
-# 运行单元测试（Node 22+；推荐 Node 24），共 188 项
+# 运行单元测试（Node 22+；推荐 Node 24），共 194 项
 $files = Get-ChildItem test -Filter *.test.js | ForEach-Object { $_.FullName }
 node --test @files
 ```
 
 - `scripts/helper-smoke.mjs` 可在不启动 DSH 的情况下单独启动 Electron 助手，验证浮窗、待机动画、拖拽移动与点击恢复（需要本机 `$DSH_HOME/electron/electron.exe`，可用 `DSH_SCREEN_ASK_ELECTRON_PATH` 覆盖；`scripts/mouse-test.ps1 -Action drag` 可自动执行拖拽）。
 - `test/file-pick.test.js` 覆盖点击选取解析输出的 JSON 校验/失败原因映射、坐标换算、多显示器浮层范围与提示条布局；`helper/point-resolve.ps1` 的文件解析依赖 Windows 资源管理器与桌面 Shell，需在真实 Windows 会话中验证。
-- `test/handwriting-ocr.test.js` 覆盖手写回退触发条件、资源完整性、尺寸规整、检测连通域/合并/行排序、CTC 解码、英文分词与裁剪；真实模型推理需在 Electron 主进程中调用 `helper/handwriting-ocr.cjs`（约 30 MB 资源随插件一起分发）。
+- `test/handwriting-ocr.test.js` 覆盖手写回退触发条件（含乱码罕见字比例）、资源完整性、尺寸规整、检测连通域/保守合并/行排序、CTC 解码、英文分词、裁剪、倾斜/旋转/方向检测、行框紧裁、后处理纠错；真实模型推理需在 Electron 主进程中调用 `helper/handwriting-ocr.cjs`（约 36 MB 资源随插件一起分发）。
 - 改动源码后，如果是 link 安装进 profile，需**完全退出并重新启动 DSH** 才能加载新代码/新助手资源。
 
 ## 同步到 GitHub

@@ -17,7 +17,7 @@ minimize / maximize / close 三连按钮（`titleBarOverlay`），渲染层既�
 | 插件 | 作用 |
 | --- | --- |
 | [`dsh-always-on-top`](./dsh-always-on-top) | 窗口右上角新增"置顶"按钮，一键让工作界面保持在桌面最顶层 |
-| [`dsh-screen-ask`](./dsh-screen-ask) | 桌面框选/全屏/点击文件识屏，本地 Windows OCR + 离线手写 OCR 回退 + 图像分析，DeepSeek 官网 / Harness / 自定义渠道联网搜索解答；支持下载后大屏阅读、追问与罗小黑待机悬浮球 |
+| [`dsh-screen-ask`](./dsh-screen-ask) | 桌面框选/全屏/点击文件识屏，本地 Windows OCR + 离线手写 OCR 回退 + 图像分析，DeepSeek 官网 / Harness / 自定义渠道联网搜索解答；支持大屏阅读、追问与罗小黑待机悬浮球 |
 
 ### dsh-always-on-top
 

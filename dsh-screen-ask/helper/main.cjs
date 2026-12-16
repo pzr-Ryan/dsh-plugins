@@ -22,6 +22,7 @@ const {
   readTextFile, readDocx, readXlsx, readPdfText, convertImageToPng, truncateChars,
 } = require('./file-source.cjs');
 const ReaderModel = require('./reader-model.cjs');
+const FilePick = require('./file-pick.cjs');
 
 const BUBBLE_WIDTH = 512;
 const BUBBLE_HEIGHT = 72;
@@ -537,6 +538,10 @@ let selecting = false;
 let pendingOverlay = null;
 let overlayWindow = null;
 let overlayResolve = null;
+// 点击选取文件浮层（全屏透明轻遮罩，接管首次点击）。
+let filePickOverlay = null;
+let filePickInit = null;
+let filePickPending = null;
 
 async function captureDisplay(display) {
   const scale = display.scaleFactor || 1;
@@ -867,44 +872,41 @@ async function readFileSelection(filePath, tmpDir) {
   };
 }
 
-/**
- * 文件模式：弹出系统文件选择框 → 读取/解析 → 把结果交给渲染层（随后自动 ask）。
- * 临时目录使用 os.tmpdir()/dsh-screen-ask-file-*，无论成功失败都在 finally 中清理。
- */
-async function startFileSelection() {
-  if (selecting) return { ok: false, busy: true };
-  selecting = true;
-  pendingImage = null;
-  pendingFile = null;
+const SYSTEM_FILE_DIALOG_OPTIONS = {
+  title: '选择要读取的文件',
+  buttonLabel: '读取',
+  properties: ['openFile'],
+  filters: [
+    { name: '支持的文件', extensions: FILE_DIALOG_EXTENSIONS },
+    { name: '所有文件', extensions: ['*'] },
+  ],
+};
+
+/** 打开系统文件选择框（作为点击选取浮层不可用时的兜底 / 顶部“改用系统文件框”）。 */
+async function openSystemFileDialog() {
+  const owner = bubble && !bubble.isDestroyed() && bubble.isVisible() ? bubble : null;
+  let picked;
+  try {
+    picked = owner ? await dialog.showOpenDialog(owner, SYSTEM_FILE_DIALOG_OPTIONS) : await dialog.showOpenDialog(SYSTEM_FILE_DIALOG_OPTIONS);
+  } catch (error) {
+    throw new HelperError('FILE_READ_FAILED', '无法打开文件选择框：' + (error && error.message ? String(error.message).slice(0, 160) : '未知错误'));
+  }
+  if (!picked || picked.canceled || !Array.isArray(picked.filePaths) || picked.filePaths.length === 0) return null;
+  return picked.filePaths[0];
+}
+
+/** 读取指定文件并 relay selection:result；临时目录仅在读取期间存在。 */
+async function readAndRelayPickedFile(filePath, inputSource) {
   let tmpDir = null;
   try {
-    const owner = bubble && !bubble.isDestroyed() && bubble.isVisible() ? bubble : null;
-    const options = {
-      title: '选择要读取的文件',
-      buttonLabel: '读取',
-      properties: ['openFile'],
-      filters: [
-        { name: '支持的文件', extensions: FILE_DIALOG_EXTENSIONS },
-        { name: '所有文件', extensions: ['*'] },
-      ],
-    };
-    let picked;
-    try {
-      picked = owner ? await dialog.showOpenDialog(owner, options) : await dialog.showOpenDialog(options);
-    } catch (error) {
-      throw new HelperError('FILE_READ_FAILED', '无法打开文件选择框：' + (error && error.message ? String(error.message).slice(0, 160) : '未知错误'));
-    }
-    if (!picked || picked.canceled || !Array.isArray(picked.filePaths) || picked.filePaths.length === 0) {
-      relayToRenderer('selection:event', { type: 'selection:cancel' });
-      return { ok: false, canceled: true };
-    }
     tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dsh-screen-ask-file-'));
-    const result = await readFileSelection(picked.filePaths[0], tmpDir);
+    const result = await readFileSelection(filePath, tmpDir);
     pendingImage = result.image ? { mimeType: result.image.mimeType, data: result.image.data } : null;
     pendingFile = result.file || null;
-    log('文件读取完成', 'kind=' + result.file.kind, 'bytes=' + result.file.bytes, 'chars=' + result.file.chars,
+    log('文件读取完成', 'source=' + inputSource, 'kind=' + result.file.kind, 'bytes=' + result.file.bytes, 'chars=' + result.file.chars,
       'truncated=' + result.file.truncated, 'pages=' + (result.file.pagesRead || 0) + '/' + (result.file.pagesTotal || 0),
       'hasImage=' + result.hasImage);
+    showBubble();
     relayToRenderer('selection:event', {
       type: 'selection:result',
       source: 'file',
@@ -921,11 +923,222 @@ async function startFileSelection() {
     return { ok: true, kind: result.file.kind, chars: result.file.chars };
   } catch (error) {
     const err = normalizeError(error);
+    showBubble();
     relayToRenderer('selection:event', { type: 'selection:error', code: err.code, message: err.message });
     return { ok: false, code: err.code };
   } finally {
-    selecting = false;
     if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** 运行一次性的屏幕坐标解析脚本（点击选文件时，无后台常驻）。 */
+function runPointResolver(point) {
+  return new Promise((resolve) => {
+    let args;
+    try {
+      args = FilePick.buildResolverArgs(path.join(__dirname, 'point-resolve.ps1'), point);
+    } catch {
+      resolve({ ok: false, reason: 'resolver-failed', message: FilePick.failureMessage('resolver-failed') });
+      return;
+    }
+    execFile(powershellPath(), args, {
+      windowsHide: true,
+      timeout: FilePick.RESOLVE_TIMEOUT_MS,
+      maxBuffer: 256 * 1024,
+      encoding: 'utf8',
+    }, (error, stdout, stderr) => {
+      if (error) {
+        log('点击位置解析失败', 'timeout=' + Boolean(error.killed), 'msg=' + String(error.message || stderr || '').slice(0, 160));
+        resolve({ ok: false, reason: 'resolver-failed', message: FilePick.failureMessage('resolver-failed') });
+        return;
+      }
+      const parsed = FilePick.parseResolverOutput(stdout);
+      if (!parsed.ok) log('点击位置未命中文件', 'reason=' + parsed.reason, 'name=' + (parsed.name || ''));
+      resolve(parsed);
+    });
+  });
+}
+
+function hideFilePickOverlay() {
+  if (filePickOverlay && !filePickOverlay.isDestroyed()) {
+    try { filePickOverlay.hide(); } catch { /* ignore */ }
+  }
+}
+
+function closeFilePickOverlay() {
+  const win = filePickOverlay;
+  filePickOverlay = null;
+  filePickInit = null;
+  const pending = filePickPending;
+  filePickPending = null;
+  if (pending) {
+    try { pending({ action: 'cancel' }); } catch { /* ignore */ }
+  }
+  if (win && !win.isDestroyed()) {
+    try { win.close(); } catch { /* ignore */ }
+  }
+}
+
+function ensureFilePickOverlay() {
+  if (filePickOverlay && !filePickOverlay.isDestroyed()) return Promise.resolve(filePickOverlay);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const bounds = FilePick.virtualOverlayBounds(screen.getAllDisplays());
+    const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    filePickInit = { bounds, ...FilePick.overlayBarLayout(bounds, cursorDisplay) };
+    const win = new BrowserWindow({
+      ...bounds,
+      frame: false,
+      transparent: true,
+      backgroundColor: '#00000000',
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      alwaysOnTop: true,
+      skipTaskbar: true,
+      hasShadow: false,
+      focusable: true,
+      show: false,
+      title: '点击选取文件',
+      webPreferences: {
+        preload: path.join(__dirname, 'filepick-preload.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: false,
+      },
+    });
+    filePickOverlay = win;
+    try { win.setAlwaysOnTop(true, 'screen-saver'); } catch { /* ignore */ }
+    try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* ignore */ }
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      if (filePickOverlay === win) filePickOverlay = null;
+      if (!win.isDestroyed()) { try { win.close(); } catch { /* ignore */ } }
+      reject(error instanceof Error ? error : new Error('file pick overlay failed'));
+    };
+    win.on('closed', () => {
+      if (filePickOverlay === win) { filePickOverlay = null; filePickInit = null; }
+      const pending = filePickPending;
+      if (pending) {
+        filePickPending = null;
+        try { pending({ action: 'cancel' }); } catch { /* ignore */ }
+      }
+      if (!settled) { settled = true; reject(new Error('file pick overlay closed')); }
+    });
+    win.loadURL(pathToFileURL(path.join(__dirname, 'filepick.html')).href).then(() => {
+      if (win.isDestroyed()) { fail(new Error('file pick overlay destroyed')); return; }
+      if (settled) return;
+      settled = true;
+      try { win.setBounds(bounds); win.show(); win.focus(); } catch { /* ignore */ }
+      resolve(win);
+    }).catch(fail);
+  });
+}
+
+async function showFilePickOverlay(hintMessage) {
+  const win = await ensureFilePickOverlay();
+  if (!win || win.isDestroyed()) throw new Error('file pick overlay unavailable');
+  const bounds = FilePick.virtualOverlayBounds(screen.getAllDisplays());
+  const cursorDisplay = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+  filePickInit = { bounds, ...FilePick.overlayBarLayout(bounds, cursorDisplay) };
+  try { win.setBounds(bounds); } catch { /* ignore */ }
+  try { win.webContents.send('filepick:reset'); } catch { /* ignore */ }
+  win.show();
+  win.focus();
+  if (hintMessage) {
+    try { win.webContents.send('filepick:hint', { message: hintMessage }); } catch { /* ignore */ }
+  }
+  return win;
+}
+
+function waitFilePickAction() {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (!filePickPending) return;
+      filePickPending = null;
+      hideFilePickOverlay();
+      resolve({ action: 'timeout' });
+    }, FilePick.PICK_SESSION_TIMEOUT_MS);
+    filePickPending = (payload) => {
+      clearTimeout(timer);
+      resolve(payload);
+    };
+  });
+}
+
+/** 进入点击选取循环；返回 {kind:'file', path,...}、{kind:'fallback'} 或 {kind:'cancel'}。 */
+async function pickFileByPointing() {
+  let hint = '';
+  for (;;) {
+    await showFilePickOverlay(hint);
+    hint = '';
+    const action = await waitFilePickAction();
+    if (!action) return { kind: 'cancel' };
+    if (action.action === 'cancel' || action.action === 'timeout') return { kind: 'cancel' };
+    if (action.action === 'fallback') return { kind: 'fallback' };
+    await sleep(120); // 等浮层隐藏后，再读取光标下的窗口
+    if (!action.point) {
+      hint = FilePick.failureMessage('resolver-failed');
+      continue;
+    }
+    const resolved = await runPointResolver(action.point);
+    if (resolved.ok) return { kind: 'file', path: resolved.path, source: resolved.source, name: resolved.name };
+    hint = resolved.message || FilePick.failureMessage(resolved.reason);
+  }
+}
+
+/**
+ * 文件模式（v0.3.0）：
+ * - 先在桌面 / 资源管理器上显示轻遮罩浮层，用户点击文件后一次性解析真实路径并读取；
+ * - 无效位置提示后继续选取；右键 / Esc / 取消按钮退出；顶部可切回系统文件框兜底；
+ * - 读取结果与旧流程一致，成功后 relayer selection:result 并自动触发解答；临时目录用后即删。
+ */
+async function startFileSelection() {
+  if (selecting) return { ok: false, busy: true };
+  selecting = true;
+  pendingImage = null;
+  pendingFile = null;
+  try {
+    if (bubble && !bubble.isDestroyed()) {
+      bubble.hide();
+      await sleep(160); // 等浮窗从合成画面消失
+    }
+    let choice;
+    try {
+      choice = await pickFileByPointing();
+    } catch (error) {
+      log('点击选取浮层不可用，改用系统文件框', error && error.message ? String(error.message).slice(0, 160) : String(error));
+      choice = { kind: 'fallback' };
+    }
+    closeFilePickOverlay();
+    if (choice.kind === 'cancel') {
+      showBubble();
+      relayToRenderer('selection:event', { type: 'selection:cancel' });
+      return { ok: false, canceled: true };
+    }
+    if (choice.kind === 'fallback') {
+      showBubble();
+      const pickedPath = await openSystemFileDialog();
+      if (!pickedPath) {
+        showBubble();
+        relayToRenderer('selection:event', { type: 'selection:cancel' });
+        return { ok: false, canceled: true };
+      }
+      return await readAndRelayPickedFile(pickedPath, 'dialog');
+    }
+    return await readAndRelayPickedFile(choice.path, choice.source || 'click');
+  } catch (error) {
+    const err = normalizeError(error);
+    showBubble();
+    relayToRenderer('selection:event', { type: 'selection:error', code: err.code, message: err.message });
+    return { ok: false, code: err.code };
+  } finally {
+    closeFilePickOverlay();
+    selecting = false;
+    showBubble();
   }
 }
 
@@ -1076,6 +1289,34 @@ ipcMain.handle('app:select', async (_event, mode) => {
 
 ipcMain.handle('app:pick-file', async () => {
   return startFileSelection();
+});
+
+ipcMain.handle('filepick:init', () => filePickInit || null);
+
+ipcMain.on('filepick:click', () => {
+  const pending = filePickPending;
+  if (!pending) return;
+  filePickPending = null;
+  let point = null;
+  try { point = FilePick.toPhysicalPoint(screen); } catch { point = null; }
+  hideFilePickOverlay();
+  pending({ action: 'click', point });
+});
+
+ipcMain.on('filepick:cancel', () => {
+  const pending = filePickPending;
+  if (!pending) return;
+  filePickPending = null;
+  hideFilePickOverlay();
+  pending({ action: 'cancel' });
+});
+
+ipcMain.on('filepick:fallback', () => {
+  const pending = filePickPending;
+  if (!pending) return;
+  filePickPending = null;
+  hideFilePickOverlay();
+  pending({ action: 'fallback' });
 });
 
 ipcMain.on('app:resize', (_event, height) => {

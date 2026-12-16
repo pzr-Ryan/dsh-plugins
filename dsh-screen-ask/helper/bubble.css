@@ -289,7 +289,21 @@ button:disabled { cursor: default; }
 @keyframes blink { 50% { opacity: 0; } }
 
 /* ------------------------------ 来源 ------------------------------ */
-.sources { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }
+.sources-toggle {
+  width: 100%; margin-top: 9px; padding: 7px 9px;
+  display: flex; align-items: center; gap: 6px;
+  border: 1.5px solid var(--ink-line); border-radius: 10px; background: var(--paper-bright); color: var(--ink);
+  font-size: 11.5px; font-weight: 800; line-height: 1.25; text-align: left;
+  box-shadow: 0 1.5px 0 var(--ink-line); transition: background .12s ease, transform .08s ease;
+}
+.sources-toggle:hover { background: var(--moss-soft); }
+.sources-toggle:active { transform: translateY(1px); box-shadow: 0 0.5px 0 var(--ink-line); }
+.sources-toggle[aria-expanded="true"] { background: var(--moss-soft); }
+.sources-toggle .src-chev { flex: 0 0 auto; width: 7px; height: 7px; margin: 0 2px 0 1px; border-right: 2px solid var(--ink); border-bottom: 2px solid var(--ink); transform: rotate(-45deg); transition: transform .15s ease; }
+.sources-toggle[aria-expanded="true"] .src-chev { transform: rotate(45deg); }
+.sources-toggle .src-hint { margin-left: auto; font-size: 10.5px; font-weight: 700; color: var(--muted); }
+.sources { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
+.sources[hidden] { display: none; }
 .source { display: flex; align-items: flex-start; gap: 7px; padding: 6px 8px; border: 1.5px solid var(--ink-line); border-radius: 10px; background: var(--paper-bright); }
 .source .num { flex: 0 0 18px; width: 18px; height: 18px; border-radius: 6px; background: var(--moss-soft); border: 1.5px solid var(--ink-line); display: inline-flex; align-items: center; justify-content: center; font: 800 10px/1 "Cascadia Mono", Consolas, monospace; color: var(--ink); margin-top: 1px; }
 .source .body { min-width: 0; flex: 1 1 auto; }
@@ -517,7 +531,7 @@ body.reader-open #toast { pointer-events: auto; }
 .fu-question.collapsed { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: #3B362C; }
 .fu-round .answer.fu-answer { margin-top: 6px; }
 .fu-note { margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--muted); }
-.fu-round .sources.fu-sources { margin-top: 6px; }
+.fu-round .fu-sources .sources-toggle { margin-top: 6px; }
 .fu-round .cost.fu-cost { margin-top: 6px; }
 .fu-round .actions { margin-top: 6px; }
 .fu-round .status-row { margin-top: 7px; }

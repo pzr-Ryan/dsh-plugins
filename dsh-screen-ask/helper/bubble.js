@@ -113,6 +113,7 @@
     thread: null,
     followUpDraft: '',
     followUpExpanded: {},
+    sourcesOpen: {},
     seq: 0
   };
   let lastConfigErrorShown = '';
@@ -781,10 +782,27 @@
     container.appendChild(staleSlot);
   }
 
-  function renderSources(container, sources) {
+  function renderSources(container, sources, key) {
     if (!Array.isArray(sources) || sources.length === 0) return;
-    container.appendChild(make('div', 'section-label', '来源（' + sources.length + '）'));
+    const stateKey = String(key || 'main');
+    const expanded = Boolean(state.sourcesOpen[stateKey]);
+    const toggle = button('', 'sources-toggle', null, expanded ? '收起来源' : '展开来源');
+    toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    toggle.appendChild(make('span', 'src-chev'));
+    toggle.appendChild(make('span', 'src-label', '来源（' + sources.length + '）'));
+    const hint = make('span', 'src-hint', expanded ? '收起' : '展开');
+    toggle.appendChild(hint);
     const list = make('div', 'sources');
+    list.hidden = !expanded;
+    toggle.addEventListener('click', () => {
+      const next = !state.sourcesOpen[stateKey];
+      state.sourcesOpen[stateKey] = next;
+      list.hidden = !next;
+      toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+      toggle.title = next ? '收起来源' : '展开来源';
+      hint.textContent = next ? '收起' : '展开';
+    });
+    container.appendChild(toggle);
     sources.forEach((src, idx) => {
       if (!src || typeof src !== 'object') return;
       const item = make('div', 'source');
@@ -1048,7 +1066,11 @@
     state.thread = null;
     state.followUpDraft = '';
     state.followUpExpanded = {};
+    Object.keys(state.sourcesOpen || {}).forEach((k) => { if (k.indexOf('fu:') === 0) delete state.sourcesOpen[k]; });
     followUpComposing = false;
+  }
+  function followUpSourcesKey(round) {
+    return 'fu:' + (state.thread && state.thread.id ? state.thread.id : '') + ':' + (round && round.round !== undefined && round.round !== null ? round.round : '0');
   }
   function cancelInFlight() {
     if (!state.active) return;
@@ -1169,7 +1191,7 @@
       }
       if (round.sources && round.sources.length) {
         const srcWrap = make('div', 'fu-sources');
-        renderSources(srcWrap, round.sources);
+        renderSources(srcWrap, round.sources, followUpSourcesKey(round));
         card.appendChild(srcWrap);
       }
       if (round.result) {
@@ -1282,6 +1304,7 @@
     if (roundNumber > FOLLOW_UP_MAX_ROUNDS) { showToast('error', '已达追问轮数上限（' + FOLLOW_UP_MAX_ROUNDS + ' 轮）。'); return; }
     // 重试/确认/新追问：未完成的旧轮（错误/已停止/待确认）一律替换，不进入上下文。
     const round = { round: roundNumber, question: trimmed, status: 'searching', phase: 'searching', answer: '', sources: [], result: null, error: null };
+    delete state.sourcesOpen[followUpSourcesKey(round)];
     state.thread.rounds = doneRounds.concat([round]);
     state.seq += 1;
     const id = 'ask-' + Date.now().toString(36) + '-' + state.seq;
@@ -1327,6 +1350,7 @@
     if (!round || !state.thread) return;
     if (state.active && state.active.followUp && state.active.followUp.round === round) return;
     state.thread.rounds = state.thread.rounds.filter((r) => r !== round);
+    delete state.sourcesOpen[followUpSourcesKey(round)];
     state.followUpDraft = round.question || '';
     state.error = null;
     state.needConfirm = null;
@@ -1354,7 +1378,7 @@
       container.appendChild(make('div', 'banner info', '模型未返回用量信息，实际费用未知；仅记录了预估费用。'));
     }
     const srcs = Array.isArray(result.sources) && result.sources.length ? result.sources : (state.sources || []);
-    renderSources(container, srcs);
+    renderSources(container, srcs, 'main');
     container.appendChild(renderCost(result));
     const actions = make('div', 'actions');
     const copyBtn = button('复制答案', 'btn primary', () => copyText(result.answer || '', '已复制答案'));
@@ -1460,7 +1484,7 @@
       if (state.error.code === 'ABORTED' && state.answer) {
         mainEl.appendChild(make('div', 'section-label', '已生成的部分内容'));
         renderAnswerInto(mainEl, state.answer, false);
-        if (state.sources.length) renderSources(mainEl, state.sources);
+        if (state.sources.length) renderSources(mainEl, state.sources, 'main');
       }
       restoreFocus(savedSelection, savedFollowUp);
       return;
@@ -1474,7 +1498,7 @@
         return;
       }
       renderStatus(mainEl);
-      if (state.sources.length) renderSources(mainEl, state.sources);
+      if (state.sources.length) renderSources(mainEl, state.sources, 'main');
       if (state.answer) {
         mainEl.appendChild(make('div', 'section-label', '回答（生成中）'));
         renderAnswerInto(mainEl, state.answer, true);
@@ -1540,6 +1564,7 @@
   function dismissPanel() {
     cancelInFlight();
     resetThreadState();
+    state.sourcesOpen = {};
     state.answer = '';
     state.answerText = '';
     state.askedOcrText = '';
@@ -1599,6 +1624,7 @@
     const opts = options || {};
     cancelInFlight();
     resetThreadState();
+    state.sourcesOpen = {};
     const text = typeof opts.text === 'string' ? opts.text : state.ocrText;
     const trimmed = text.trim();
     const direction = state.direction === 'text' || state.direction === 'image' ? state.direction : 'auto';
@@ -2447,6 +2473,7 @@
       state.active = null;
       state.answer = '';
       state.sources = [];
+      state.sourcesOpen = {};
       state.result = null;
       state.error = null;
       state.needConfirm = null;

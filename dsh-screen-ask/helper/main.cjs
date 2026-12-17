@@ -185,6 +185,7 @@ startHostCallbackServer();
 // ------------------------------ 浮窗 ------------------------------
 let bubble = null;
 let bubbleBottom = null;
+let pendingRevealTimer = 0;
 let windowMode = 'expanded'; // 'expanded' | 'idle'
 let idleDrag = null; // { timer, startCursor, startBounds, moved, last }：待机悬浮球拖拽（主进程轮询全局光标，避免跨 DPI 坐标误差）
 // 大屏阅读：打开期间 { fill, saved: { height, right, bottom, displayId } }；关闭时还原浮窗位置。
@@ -287,9 +288,28 @@ function createBubble() {
   });
 }
 
+function clearPendingReveal() {
+  if (pendingRevealTimer) { clearTimeout(pendingRevealTimer); pendingRevealTimer = 0; }
+}
+
 function showBubble() {
+  clearPendingReveal();
   if (!bubble || bubble.isDestroyed()) { createBubble(); return; }
   try { bubble.showInactive(); } catch { /* ignore */ }
+}
+
+// 隐藏状态下先把结果渲染进渲染层并同步好窗口高度，再由 app:ui-ready 显示；400ms 兜底防止渲染层异常时浮窗不出现。
+function deferBubbleReveal() {
+  clearPendingReveal();
+  pendingRevealTimer = setTimeout(() => {
+    pendingRevealTimer = 0;
+    showBubble();
+  }, 400);
+}
+
+function revealBubbleWhenReady() {
+  if (!pendingRevealTimer) return;
+  showBubble();
 }
 
 function resizeBubble(height) {
@@ -316,10 +336,13 @@ function applyBubbleBounds(width, height, right, bottom) {
   if (x + w > area.x + area.width) x = Math.max(area.x, area.x + area.width - w);
   if (y < area.y) y = area.y;
   if (y + h > area.y + area.height) y = Math.max(area.y, area.y + area.height - h);
+  const target = { x: Math.round(x), y: Math.round(y), width: w, height: h };
   try {
-    bubble.setBounds({ x: Math.round(x), y: Math.round(y), width: w, height: h });
+    if (b.x !== target.x || b.y !== target.y || b.width !== target.width || b.height !== target.height) {
+      bubble.setBounds(target);
+    }
   } catch { /* ignore */ }
-  bubbleBottom = Math.round(y) + h;
+  bubbleBottom = target.y + h;
 }
 
 function clampToWorkArea(x, y, width, height, display) {
@@ -629,6 +652,7 @@ async function startSelection(mode) {
   const targetMode = mode === 'fullscreen' ? 'fullscreen' : 'frame';
   if (selecting) return { ok: false, busy: true };
   selecting = true;
+  clearPendingReveal();
   pendingImage = null;
   if (bubble && !bubble.isDestroyed()) bubble.hide();
   try {
@@ -695,7 +719,6 @@ async function startSelection(mode) {
         'code=' + (ocrCode || 'NONE'), 'hasImage=' + Boolean(image),
         'bytes=' + (image ? image.bytes : 0));
     }
-    showBubble();
     relayToRenderer('selection:event', {
       type: 'selection:result', text, mode: targetMode,
       preferImage: Boolean(assessment.preferImage && image),
@@ -703,16 +726,16 @@ async function startSelection(mode) {
       imageOnly: Boolean(assessment.preferImage && image),
       ocrFailed: Boolean(ocrCode), ocrMeaningful: assessment.meaningful, lowText: assessment.lowText,
     });
+    deferBubbleReveal();
     return { ok: true, chars: Array.from(text).length, preferImage: Boolean(assessment.preferImage && image), hasImage: Boolean(image) };
   } catch (error) {
     const err = normalizeError(error);
-    showBubble();
     relayToRenderer('selection:event', { type: 'selection:error', code: err.code, message: err.message });
+    deferBubbleReveal();
     return { ok: false, code: err.code };
   } finally {
     selecting = false;
     closeOverlay();
-    showBubble();
   }
 }
 
@@ -907,7 +930,6 @@ async function readAndRelayPickedFile(filePath, inputSource) {
     log('文件读取完成', 'source=' + inputSource, 'kind=' + result.file.kind, 'bytes=' + result.file.bytes, 'chars=' + result.file.chars,
       'truncated=' + result.file.truncated, 'pages=' + (result.file.pagesRead || 0) + '/' + (result.file.pagesTotal || 0),
       'hasImage=' + result.hasImage);
-    showBubble();
     relayToRenderer('selection:event', {
       type: 'selection:result',
       source: 'file',
@@ -921,11 +943,12 @@ async function readAndRelayPickedFile(filePath, inputSource) {
       ocrMeaningful: result.ocrMeaningful,
       lowText: result.lowText,
     });
+    deferBubbleReveal();
     return { ok: true, kind: result.file.kind, chars: result.file.chars };
   } catch (error) {
     const err = normalizeError(error);
-    showBubble();
     relayToRenderer('selection:event', { type: 'selection:error', code: err.code, message: err.message });
+    deferBubbleReveal();
     return { ok: false, code: err.code };
   } finally {
     if (tmpDir) await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
@@ -1100,6 +1123,7 @@ async function pickFileByPointing() {
 async function startFileSelection() {
   if (selecting) return { ok: false, busy: true };
   selecting = true;
+  clearPendingReveal();
   pendingImage = null;
   pendingFile = null;
   try {
@@ -1133,13 +1157,12 @@ async function startFileSelection() {
     return await readAndRelayPickedFile(choice.path, choice.source || 'click');
   } catch (error) {
     const err = normalizeError(error);
-    showBubble();
     relayToRenderer('selection:event', { type: 'selection:error', code: err.code, message: err.message });
+    deferBubbleReveal();
     return { ok: false, code: err.code };
   } finally {
     closeFilePickOverlay();
     selecting = false;
-    showBubble();
   }
 }
 
@@ -1350,12 +1373,18 @@ ipcMain.on('filepick:fallback', () => {
   pending({ action: 'fallback' });
 });
 
-ipcMain.on('app:resize', (_event, height) => {
+ipcMain.on('app:resize', (event, height) => {
   resizeBubble(height);
+  event.returnValue = true;
 });
 
-ipcMain.on('app:set-window-mode', (_event, idle) => {
+ipcMain.on('app:set-window-mode', (event, idle) => {
   setBubbleWindowMode(idle === true);
+  event.returnValue = true;
+});
+
+ipcMain.on('app:ui-ready', () => {
+  revealBubbleWhenReady();
 });
 
 ipcMain.handle('app:reader-open', (_event, options) => openReaderWindow(options || {}));

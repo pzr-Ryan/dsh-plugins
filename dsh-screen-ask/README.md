@@ -2,7 +2,7 @@
 
 DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌面区域，或在桌面/资源管理器中直接点击本地文件 → 本地 OCR/手写 OCR 回退/文件解析 → 联网搜索并给出带来源的解答**。支持在大屏阅读器中阅读长答案，并可在结果后继续追问；内置 DeepSeek 官网、DeepSeek Harness 渠道，也可自建 Anthropic/OpenAI 兼容搜索渠道。浮窗空闲后会缩小成星月夜悬浮球，罗小黑趴在球上眨眼/打哈欠。
 
-> 当前版本：`0.6.1`，适配 DSH `^0.3.0-rc.3`，仅支持 Windows 10/11 x64。
+> 当前版本：`0.6.2`，适配 DSH `^0.3.0-rc.3`，仅支持 Windows 10/11 x64。
 
 ## 功能特性
 
@@ -26,6 +26,7 @@ DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌�
   - 正常状态是深色胶囊状态栏：头像、选取方式、搜索方向、搜索渠道、快捷键键帽、选取按钮。
   - 长时间未使用后缩成**星月夜圆形悬浮球**，罗小黑正面抱住悬浮球，两只小爪子搭在球上；待机时不定时眨眼或打哈欠。待机悬浮球可**按住拖拽**到桌面任意位置（自动限制在当前显示器工作区内，拖拽松手不会误触唤醒），**点击**悬浮球恢复状态栏。
   - 待机触发时长与待机动画间隔均可在后台设置。
+  - **浮窗自适应**：解答/追问流式输出或打开菜单时按内容同步调整窗口高度（上限 760px；超出时自动压缩卡片滚动区域，不裁切顶部标题与操作条）。框选或选文件后先完成布局再显示浮窗，避免卡片被裁切或短暂显示不全。
 - **后台设置页**：DSH 设置 →「识屏搜索」，可配置各渠道 API 地址、模型、API Key 环境变量名、价格、自定义渠道、预算上限、OCR/输出上限、文件读取限额、追问限额、待机时长与动画间隔等；保存即时生效（新请求）。
 - **来源折叠**：结果与追问中的来源默认收束为一行「来源（N）」，点击展开具体来源卡片（编号、标题、链接、摘要），再次点击收起；主回答与各追问轮次分别记忆展开状态，重新选取或发起新解答后恢复默认收束。
 - **结果卡**：可编辑识别原文（修改后旧答案标记为「基于旧文本」）、复制答案/原文、重新选取、停止、重新解答、打开来源链接；Markdown 经白名单过滤后渲染，链接仅允许 http/https。
@@ -153,6 +154,7 @@ dsh-screen-ask/
 |   ├── preload.cjs           # 安全桥接 API
 |   ├── bubble.js / bubble.css / index.html  # 浮窗状态栏、大屏阅读器与待机悬浮球 UI
 |   ├── reader-model.cjs      # 大屏阅读分块/目录/窗口尺寸计算
+|   ├── bubble-layout.cjs     # 浮窗高度与卡片滚动区自适应计算（渲染进程与单测共用）
 |   ├── file-source.cjs       # 本地文件读取与解析（文本/docx/xlsx/pdf/图片）
 |   ├── file-pick.cjs        # 点击选取文件：解析脚本输出校验/坐标换算/提示文案/浮层布局
 |   ├── filepick.html / filepick.css / filepick.js / filepick-preload.cjs # 点击选取浮层
@@ -165,7 +167,7 @@ dsh-screen-ask/
 |   ├── idle/                 # 星月夜球 + 罗小黑待机/眨眼/打哈欠帧
 |   └── xiaohei.png           # 浮窗头像
 ├── lib/client.js             # DSH 设置页（识屏搜索配置表单，含自定义渠道卡片）
-├── test/                     # node:test 单元测试（199 项）
+├── test/                     # node:test 单元测试（204 项）
 ├── scripts/                  # 开发/验证脚本与 GitHub 同步脚本
 ├── design/                   # 设计预览、生成帧脚本与原始素材
 └── .gitignore
@@ -184,13 +186,14 @@ dsh-screen-ask/
 ## 开发与测试
 
 ```powershell
-# 运行单元测试（Node 22+；推荐 Node 24），共 199 项
+# 运行单元测试（Node 22+；推荐 Node 24），共 204 项
 $files = Get-ChildItem test -Filter *.test.js | ForEach-Object { $_.FullName }
 node --test @files
 ```
 
 - `scripts/helper-smoke.mjs` 可在不启动 DSH 的情况下单独启动 Electron 助手，验证浮窗、待机动画、拖拽移动与点击恢复（需要本机 `$DSH_HOME/electron/electron.exe`，可用 `DSH_SCREEN_ASK_ELECTRON_PATH` 覆盖；`scripts/mouse-test.ps1 -Action drag` 可自动执行拖拽）。
 - `test/file-pick.test.js` 覆盖点击选取解析输出的 JSON 校验/失败原因映射、坐标换算、多显示器浮层范围与提示条布局；`helper/point-resolve.ps1` 的文件解析依赖 Windows 资源管理器与桌面 Shell，需在真实 Windows 会话中验证。
+- `test/bubble-layout.test.js` 覆盖浮窗高度夹取、卡片滚动区自动压缩上限，以及渲染层同步 resize、隐藏时先布局再显示、主进程去重 setBounds 等关键回归约束。
 - `test/handwriting-ocr.test.js` 覆盖手写回退触发条件（含乱码罕见字比例）、资源完整性（含 `lexicon.txt.gz`）、尺寸规整、检测连通域/保守合并/行排序、CTC 贪心/前缀束搜索、词典语言模型重排、英文分词、裁剪、倾斜/90°/180°旋转/方向检测、页面碎片过滤、漏行补检、行框紧裁、对比度/二值化变体、后处理纠错；真实模型推理需在 Electron 主进程中调用 `helper/handwriting-ocr.cjs`（约 35 MiB 资源随插件一起分发）。
 - 改动源码后，如果是 link 安装进 profile，需**完全退出并重新启动 DSH** 才能加载新代码/新助手资源。
 
@@ -207,6 +210,12 @@ node scripts/sync-github.mjs
 - 未来每轮设计确认后，会同步更新该目录并提交推送。
 
 ## 更新记录
+
+### 0.6.2
+
+- 优化识屏解答全流程的浮窗高度自适应：渲染层改为同步测量并调整窗口高度（不再依赖 `requestAnimationFrame`），流式输出、追问和菜单展开时卡片始终完整显示；内容超过窗口上限 760px 时自动压缩卡片滚动区域并保持顶部标题/操作条可见。
+- 框选或选文件完成识别后，先在隐藏状态完成结果布局与窗口调整，再由渲染层通知主进程显示浮窗（400ms 兜底），避免结果返回或解答期间短暂裁切卡片。
+- 浮窗尺寸 IPC 改为同步确认、跳过相同 bounds 的重复 `setBounds`，并加入 `ResizeObserver` 兜底，减少布局与窗口尺寸不同步的闪烁。
 
 ### 0.6.1
 

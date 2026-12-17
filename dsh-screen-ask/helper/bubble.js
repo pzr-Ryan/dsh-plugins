@@ -22,6 +22,7 @@
   const readerScrollEl = $('readerScroll');
   const readerContentEl = $('readerContent');
   const ReaderModel = window.ReaderModel;
+  const BubbleLayout = window.BubbleLayout;
 
   const ENGINE_LABEL = { official: 'DeepSeek 官网', harness: 'DeepSeek Harness' };
   const ENGINE_SHORT = { official: 'DeepSeek 官网', harness: 'Harness' };
@@ -201,14 +202,33 @@
       return p;
     }).join('+');
   }
-  function scheduleResize() {
-    window.requestAnimationFrame(() => {
-      try {
-        if (state.idle || state.idleTransition || state.reader.open) return;
-        const h = Math.ceil(stackEl.getBoundingClientRect().height) + 16;
-        if (h > 0) api.resize(h);
-      } catch (e) { /* ignore */ }
-    });
+  // 同步测量并立即调整窗口高度：框选/OCR 期间窗口隐藏时 rAF 会暂停，不能把 resize 推迟到下一帧。
+  function resizeNow() {
+    try {
+      if (state.idle || state.idleTransition || state.reader.open) return;
+      // 每次从不受限的原始高度重新测量，避免和 ResizeObserver 反复触发。
+      mainEl.style.maxHeight = '';
+      let stackHeight = stackEl.getBoundingClientRect().height;
+      const mainVisible = !mainEl.classList.contains('hidden');
+      if (BubbleLayout) {
+        const cap = BubbleLayout.mainMaxHeightFor({
+          stackHeight,
+          mainHeight: mainVisible ? mainEl.getBoundingClientRect().height : 0,
+          mainVisible,
+        });
+        if (cap !== null) {
+          mainEl.style.maxHeight = cap + 'px';
+          stackHeight = stackEl.getBoundingClientRect().height;
+        }
+      }
+      const h = BubbleLayout ? BubbleLayout.windowHeightFor(stackHeight) : Math.ceil(stackHeight) + 16;
+      if (h > 0) api.resize(h);
+    } catch (e) { /* ignore */ }
+  }
+  // 结果已在隐藏状态下渲染并同步 resize，通知主进程可以显示窗口（避免先按旧高度闪一下）。
+  function notifySelectionReady() {
+    if (typeof api.uiReady !== 'function') return;
+    try { api.uiReady('selection'); } catch (e) { /* ignore */ }
   }
   function showToast(kind, message) {
     if (state.idle || state.idleTransition) wakeIdle(true);
@@ -331,7 +351,7 @@
       idleAnimTimer = 0;
       document.body.classList.remove('idle-wake');
       state.idleTransition = false;
-      scheduleResize();
+      resizeNow();
       resetIdleTimer();
     }, 420);
   }
@@ -688,7 +708,7 @@
     }
     updateHeaderStaleTag();
     refreshFollowUpBar();
-    scheduleResize();
+    resizeNow();
   }
   function updateHeaderStaleTag() {
     const holder = document.getElementById('staleTagSlot');
@@ -1236,7 +1256,7 @@
       state.followUpDraft = ta.value;
       updateFollowUpHeight(ta);
       refreshFollowUpBar();
-      scheduleResize();
+      resizeNow();
     });
     ta.addEventListener('compositionstart', () => { followUpComposing = true; });
     ta.addEventListener('compositionend', () => { followUpComposing = false; });
@@ -1556,7 +1576,7 @@
     renderMenu();
     renderMain();
     renderToast();
-    scheduleResize();
+    resizeNow();
     resetIdleTimer();
   }
 
@@ -1710,7 +1730,7 @@
       if (!fuBody) { render(); return; }
       renderMarkdown(round.answer || '', fuBody);
       if (!fuBody.querySelector('.stream-caret')) fuBody.appendChild(make('span', 'stream-caret'));
-      scheduleResize();
+      resizeNow();
       return;
     }
     const answerEl = document.getElementById('answerBody');
@@ -1719,7 +1739,7 @@
     if (!answerEl) { render(); return; }
     renderMarkdown(state.answer, answerEl);
     if (!answerEl.querySelector('.stream-caret')) answerEl.appendChild(make('span', 'stream-caret'));
-    scheduleResize();
+    resizeNow();
   }
 
   // ------------------------------ 大屏阅读 ------------------------------
@@ -1801,8 +1821,8 @@
     if (!state.reader.open) return;
     closeReaderFromHost();
     try {
-      Promise.resolve(api.readerClose()).then(() => { if (!state.reader.open) scheduleResize(); }).catch(() => { scheduleResize(); });
-    } catch (e) { scheduleResize(); }
+      Promise.resolve(api.readerClose()).then(() => { if (!state.reader.open) resizeNow(); }).catch(() => { resizeNow(); });
+    } catch (e) { resizeNow(); }
   }
   function toggleReader() {
     if (state.reader.open) closeReader();
@@ -2496,6 +2516,7 @@
           renderReader(false);
         }
       }
+      notifySelectionReady();
       return;
     }
     if (type === 'selection:cancel') {
@@ -2522,6 +2543,7 @@
       state.error = null;
       state.needConfirm = null;
       if (state.reader.open) closeReader(); else render();
+      notifySelectionReady();
       return;
     }
     if (type === 'toast') { showToast(event.kind || 'info', event.message || ''); return; }
@@ -2542,6 +2564,10 @@
         renderReaderHeader();
       }
     });
+  }
+  if (typeof ResizeObserver === 'function') {
+    const stackObserver = new ResizeObserver(() => { resizeNow(); });
+    stackObserver.observe(stackEl);
   }
   render();
   try { api.sendToHost({ type: 'get-state' }); } catch (e) { /* ignore */ }

@@ -605,7 +605,11 @@ export async function runHarnessSearch({
 
   let searchResult;
   try {
-    searchResult = await ctx.web.search({ query: workingQuery, maxResults: config.maxSources, llmProvider: provider, signal });
+    // DSH 0.3.0-rc.3 takes the abort signal as the second argument; keep it on the
+    // request too so older implementations that read request.signal still work.
+    const searchRequest = { query: workingQuery, maxResults: config.maxSources, llmProvider: provider };
+    if (signal) searchRequest.signal = signal;
+    searchResult = await ctx.web.search(searchRequest, signal);
   } catch (error) {
     if (isAbort(error, signal)) throw abortError();
     if (!envOnly && searchAccountFallback && isSearchAuthError(error)) {

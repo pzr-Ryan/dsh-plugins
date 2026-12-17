@@ -101,6 +101,36 @@ test('runHarnessSearch searches then streams answer with current model, capped t
   assert.equal(streamOptions.messages[0].source.kind, 'user');
 });
 
+test('runHarnessSearch forwards the abort signal to ctx.web.search as the second argument', async () => {
+  const ac = new AbortController();
+  let receivedRequest;
+  let receivedSignal;
+  const ctx = {
+    web: {
+      searchReady: async () => true,
+      search: async (request, signal) => {
+        receivedRequest = request;
+        receivedSignal = signal;
+        return { sources: [{ url: 'https://a.example/1', title: 'A', snippet: 'snippet' }] };
+      },
+    },
+    llm: {
+      stream: () => (async function* () {
+        yield { type: 'text-delta', text: '答案' };
+        yield { type: 'finish', reason: 'stop' };
+      })(),
+    },
+  };
+  const result = await runHarnessSearch({
+    ctx, config: cfg(), text: '问题', query: '问题', provider: 'deepseek-account', model: 'deepseek-flash',
+    maxTokens: 600, signal: ac.signal,
+  });
+  assert.equal(receivedSignal, ac.signal);
+  assert.equal(receivedRequest.signal, ac.signal);
+  assert.equal(receivedRequest.query, '问题');
+  assert.equal(result.answer, '答案');
+});
+
 test('runHarnessSearch refuses unavailable search, empty sources and model errors', async () => {
   const base = cfg();
   await assert.rejects(runHarnessSearch({ ctx: {}, config: base, text: 'x', query: 'x', provider: 'p', model: 'm', maxTokens: 10 }), (e) => e.code === 'HARNESS_SEARCH_UNAVAILABLE');

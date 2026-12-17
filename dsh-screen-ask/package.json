@@ -1,6 +1,6 @@
 {
   "name": "dsh-screen-ask",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "识屏搜索：框选/全屏/点击桌面或资源管理器文件读取，本地 OCR 与 PP-OCRv5 手写 OCR（去斜/补检/词典语言模型重排）回退、文件解析，DeepSeek 官网、Harness 或自定义渠道联网解答，支持大屏阅读与结果追问。罗小黑风格浮窗。",
   "icon": "assets/icon.svg",
   "type": "module",
@@ -35,12 +35,12 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.2.0",
-    "@deepseek-ai/dsh-agent-default-model": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-client-connection": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-credentials": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-host-webserver": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-llm": "^0.3.0-rc.2",
-    "@deepseek-ai/dsh-web": "^0.3.0-rc.2",
+    "@deepseek-ai/dsh-agent-default-model": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-client-connection": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-credentials": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-host-webserver": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-llm": "^0.3.0-rc.3",
+    "@deepseek-ai/dsh-web": "^0.3.0-rc.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -48,6 +48,6 @@
     "test": "node --test test/*.test.js"
   },
   "engines": {
-    "dsh": "^0.3.0-rc.2"
+    "dsh": "^0.3.0-rc.3"
   }
 }

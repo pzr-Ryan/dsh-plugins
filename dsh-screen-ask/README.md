@@ -2,7 +2,7 @@
 
 DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌面区域，或在桌面/资源管理器中直接点击本地文件 → 本地 OCR/手写 OCR 回退/文件解析 → 联网搜索并给出带来源的解答**。支持在大屏阅读器中阅读长答案，并可在结果后继续追问；内置 DeepSeek 官网、DeepSeek Harness 渠道，也可自建 Anthropic/OpenAI 兼容搜索渠道。浮窗空闲后会缩小成星月夜悬浮球，罗小黑趴在球上眨眼/打哈欠。
 
-> 当前版本：`0.6.0`，适配 DSH `^0.3.0-rc.2`，仅支持 Windows 10/11 x64。
+> 当前版本：`0.6.1`，适配 DSH `^0.3.0-rc.3`，仅支持 Windows 10/11 x64。
 
 ## 功能特性
 
@@ -34,7 +34,7 @@ DeepSeek Harness（DSH）桌面端识屏搜索插件：**框选/全屏截取桌�
 ## 环境要求
 
 - Windows 10/11 x64（依赖 `Windows.Media.Ocr`、Windows PowerShell 5.1 与 Electron 助手窗口；PDF 解析使用系统自带的 `Windows.Data.Pdf`）。
-- DSH 桌面端 `0.3.0-rc.2` 或兼容的 `^0.3.0-rc.2` 版本。
+- DSH 桌面端 `0.3.0-rc.3` 或兼容的 `^0.3.0-rc.3` 版本。
 - OCR 需系统安装中文 OCR 语言包（本机验证为 `zh-Hans-CN`）；本地手写 OCR 所需的 ONNX Runtime Web WASM、PP-OCRv5 移动版模型、字典、常用字表与词典 `lexicon.txt.gz` 已随插件打包（位于 `helper/hw-ocr/`，约 34.8 MiB / 36.5 MB），无需额外安装 Python 或 npm 依赖。
 - 助手进程使用本机 `$DSH_HOME/electron/electron.exe`（DSH 运行时自带的 Electron）。
 - DeepSeek 官网渠道需要已登录 DeepSeek 账号，或通过配置的 API Key 环境变量（默认 `DEEPSEEK_API_KEY`）提供凭据；Harness 渠道默认使用当前 DSH 的默认模型与搜索配置；自定义渠道需要在其配置的 API Key 环境变量中提供密钥（留空环境变量名则不发鉴权头）。
@@ -165,7 +165,7 @@ dsh-screen-ask/
 |   ├── idle/                 # 星月夜球 + 罗小黑待机/眨眼/打哈欠帧
 |   └── xiaohei.png           # 浮窗头像
 ├── lib/client.js             # DSH 设置页（识屏搜索配置表单，含自定义渠道卡片）
-├── test/                     # node:test 单元测试（198 项）
+├── test/                     # node:test 单元测试（199 项）
 ├── scripts/                  # 开发/验证脚本与 GitHub 同步脚本
 ├── design/                   # 设计预览、生成帧脚本与原始素材
 └── .gitignore
@@ -184,7 +184,7 @@ dsh-screen-ask/
 ## 开发与测试
 
 ```powershell
-# 运行单元测试（Node 22+；推荐 Node 24），共 198 项
+# 运行单元测试（Node 22+；推荐 Node 24），共 199 项
 $files = Get-ChildItem test -Filter *.test.js | ForEach-Object { $_.FullName }
 node --test @files
 ```
@@ -205,6 +205,13 @@ node scripts/sync-github.mjs
 - 脚本通过本机 Git 凭据管理器（`git credential fill`，需本机已保存 GitHub 凭据）或环境变量 `GITHUB_TOKEN` 获取 GitHub 凭据，不会把凭据写入文件或日志。
 - 只会上传插件运行代码、测试、脚本以及 `design/` 中确认的预览图和帧生成源文件；本机调试截图 `design/shots/`、临时目录、`node_modules` 等不会上传。
 - 未来每轮设计确认后，会同步更新该目录并提交推送。
+
+## 更新记录
+
+### 0.6.1
+
+- 适配 DSH `0.3.0-rc.3`：`engines.dsh` 与 DSH 相关 `peerDependencies` 更新为 `^0.3.0-rc.3`。
+- 修复 Harness 渠道调用 `ctx.web.search` 时取消信号未传给第二个参数的问题（同时保留请求对象上的 `signal` 以兼容旧版 DSH）。
 
 ## License
 

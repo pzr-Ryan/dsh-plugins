@@ -69,6 +69,12 @@ test('bubble window resize is synchronous and reveal waits for renderer readines
   assert.ok(bubble.includes('notifySelectionReady();'));
   // selection result/error notify reveal after rendering; resize is immediate (not rAF).
   assert.ok(bubble.includes("api.uiReady('selection')"));
+  // Size from untransformed layout (offsetHeight): during idle wake the #stack scale(0.55→1)
+  // transition would otherwise make getBoundingClientRect() report a too-short height and clip the card.
+  assert.ok(bubble.includes('stackEl.offsetHeight'));
+  assert.ok(bubble.includes('mainEl.offsetHeight'));
+  assert.ok(!bubble.includes('stackEl.getBoundingClientRect().height'));
+  assert.ok(!bubble.includes('mainEl.getBoundingClientRect().height'));
 
   const main = readFileSync(join(root, 'helper', 'main.cjs'), 'utf8');
   assert.ok(main.includes('function deferBubbleReveal()'));

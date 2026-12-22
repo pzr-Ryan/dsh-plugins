@@ -208,17 +208,19 @@
       if (state.idle || state.idleTransition || state.reader.open) return;
       // 每次从不受限的原始高度重新测量，避免和 ResizeObserver 反复触发。
       mainEl.style.maxHeight = '';
-      let stackHeight = stackEl.getBoundingClientRect().height;
+      // 用 offsetHeight 量未受 CSS transform 影响的布局高度：待机唤醒时 #stack 会有 scale(0.55→1) 过渡，
+      // getBoundingClientRect() 在该过渡期间返回缩放过的高度，会把窗口设得过矮并裁切卡片顶部。
+      let stackHeight = stackEl.offsetHeight;
       const mainVisible = !mainEl.classList.contains('hidden');
       if (BubbleLayout) {
         const cap = BubbleLayout.mainMaxHeightFor({
           stackHeight,
-          mainHeight: mainVisible ? mainEl.getBoundingClientRect().height : 0,
+          mainHeight: mainVisible ? mainEl.offsetHeight : 0,
           mainVisible,
         });
         if (cap !== null) {
           mainEl.style.maxHeight = cap + 'px';
-          stackHeight = stackEl.getBoundingClientRect().height;
+          stackHeight = stackEl.offsetHeight;
         }
       }
       const h = BubbleLayout ? BubbleLayout.windowHeightFor(stackHeight) : Math.ceil(stackHeight) + 16;

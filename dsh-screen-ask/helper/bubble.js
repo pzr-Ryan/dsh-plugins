@@ -140,6 +140,8 @@
   const FOLLOW_UP_DEFAULT_CHARS = 500;
   const FOLLOW_UP_STATUS_LABEL = { searching: '解答中', done: '已完成', aborted: '已停止', error: '失败', 'need-confirm': '待确认' };
   let followUpComposing = false;
+  // 本次 render() 完成后的 main 滚动意图：新追问定位到轮次卡片，或新问题回到顶部；其余渲染保留当前位置。
+  let pendingMainScroll = null;
 
   function activeId() { return state.active ? state.active.id : null; }
 
@@ -1158,6 +1160,25 @@
   function followUpSourcesKey(round) {
     return 'fu:' + (state.thread && state.thread.id ? state.thread.id : '') + ':' + (round && round.round !== undefined && round.round !== null ? round.round : '0');
   }
+  function revealFollowUpRound(roundNumber) {
+    const card = mainEl.querySelector('.fu-round[data-round="' + String(roundNumber) + '"]');
+    if (!card) return;
+    const head = mainEl.querySelector('.head');
+    const headBottom = head ? head.getBoundingClientRect().bottom : mainEl.getBoundingClientRect().top;
+    const next = BubbleLayout && typeof BubbleLayout.scrollTopForReveal === 'function'
+      ? BubbleLayout.scrollTopForReveal({
+          scrollTop: mainEl.scrollTop,
+          cardTop: card.getBoundingClientRect().top,
+          headBottom,
+          scrollHeight: mainEl.scrollHeight,
+          clientHeight: mainEl.clientHeight,
+        })
+      : null;
+    if (next !== null) { mainEl.scrollTop = next; return; }
+    const desired = mainEl.scrollTop + card.getBoundingClientRect().top - headBottom - 8;
+    const max = Math.max(0, mainEl.scrollHeight - mainEl.clientHeight);
+    mainEl.scrollTop = Math.min(max, Math.max(0, desired));
+  }
   function cancelInFlight() {
     if (!state.active) return;
     const id = state.active.id;
@@ -1421,6 +1442,8 @@
     state.followUpExpanded = {};
     const message = { type: 'ask', id, threadId: state.thread.id, followUp };
     if (opts.confirmHighReasoning) message.confirmHighReasoning = true;
+    // 新问题提交后自动滚动到本轮追问（新问题解答）卡片。
+    pendingMainScroll = { mode: 'round', round: roundNumber };
     try { api.sendToHost(message); } catch (e) {
       round.status = 'error';
       round.error = { code: 'HELPER_ERROR', message: '无法连接解答服务，请重试。', retryable: true, canSwitchEngine: false, engine: state.active ? state.active.engine : (state.engine || 'official') };
@@ -1638,11 +1661,22 @@
   }
 
   function render() {
+    const prevMainScroll = mainEl.scrollTop;
+    const scrollIntent = pendingMainScroll;
+    pendingMainScroll = null;
     renderBubble();
     renderMenu();
     renderMain();
     renderToast();
     resizeNow();
+    if (scrollIntent && scrollIntent.mode === 'round') {
+      revealFollowUpRound(scrollIntent.round);
+    } else if (scrollIntent && scrollIntent.mode === 'top') {
+      mainEl.scrollTop = 0;
+    } else if (prevMainScroll > 0) {
+      const max = Math.max(0, mainEl.scrollHeight - mainEl.clientHeight);
+      mainEl.scrollTop = Math.min(prevMainScroll, max);
+    }
     resetIdleTimer();
   }
 
@@ -1708,6 +1742,7 @@
 
   function startAsk(options) {
     const opts = options || {};
+    pendingMainScroll = { mode: 'top' };
     cancelInFlight();
     resetThreadState();
     state.sourcesOpen = {};

@@ -40,8 +40,26 @@
     return target < mainHeight - 0.01 ? target : null;
   }
 
+  /**
+   * 追问提交后，计算把新追问轮次滚动到吸顶标题栏下方所需的 main.scrollTop。
+   * 使用视口坐标（getBoundingClientRect）与当前 scrollTop，避免 offsetParent 偏移误差。
+   */
+  function scrollTopForReveal(input) {
+    const data = input || {};
+    const scrollTop = Number(data.scrollTop);
+    const cardTop = Number(data.cardTop);
+    const headBottom = Number(data.headBottom);
+    const scrollHeight = Number(data.scrollHeight);
+    const clientHeight = Number(data.clientHeight);
+    const gap = Number.isFinite(Number(data.gap)) ? Number(data.gap) : 8;
+    if (![scrollTop, cardTop, headBottom, scrollHeight, clientHeight].every((n) => Number.isFinite(n))) return null;
+    const desired = scrollTop + cardTop - headBottom - gap;
+    const max = Math.max(0, scrollHeight - clientHeight);
+    return Math.max(0, Math.min(max, desired));
+  }
+
   return {
     WINDOW_MAX_HEIGHT, WINDOW_MIN_HEIGHT, WINDOW_VERTICAL_MARGIN, MAIN_MIN_HEIGHT,
-    windowHeightFor, mainMaxHeightFor,
+    windowHeightFor, mainMaxHeightFor, scrollTopForReveal,
   };
 });

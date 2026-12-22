@@ -50,6 +50,29 @@ test('bubble layout: main compression respects minimum height, hidden and invali
   assert.equal(layout.mainMaxHeightFor(null), null);
 });
 
+test('bubble layout: follow-up reveal aligns new round under sticky header and clamps', () => {
+  // card is 500px below viewport top, sticky head ends at 60px; align card top 8px below head.
+  assert.equal(layout.scrollTopForReveal({ scrollTop: 0, cardTop: 500, headBottom: 60, scrollHeight: 1200, clientHeight: 470, gap: 8 }), 432);
+  assert.equal(layout.scrollTopForReveal({ scrollTop: 200, cardTop: 500, headBottom: 60, scrollHeight: 1200, clientHeight: 470, gap: 8 }), 632);
+  // never scrolls beyond available range, above top, or when card is already above the header.
+  assert.equal(layout.scrollTopForReveal({ scrollTop: 0, cardTop: 2000, headBottom: 60, scrollHeight: 1200, clientHeight: 470 }), 730);
+  assert.equal(layout.scrollTopForReveal({ scrollTop: 0, cardTop: 20, headBottom: 60, scrollHeight: 1200, clientHeight: 470 }), 0);
+  assert.equal(layout.scrollTopForReveal({ scrollTop: 0, cardTop: 200, headBottom: 60, scrollHeight: 300, clientHeight: 470 }), 0);
+  assert.equal(layout.scrollTopForReveal(null), null);
+  assert.equal(layout.scrollTopForReveal({ scrollTop: 0, cardTop: NaN, headBottom: 60, scrollHeight: 1200, clientHeight: 470 }), null);
+  assert.equal(layout.scrollTopForReveal({ scrollTop: 0, cardTop: 500, headBottom: 60, scrollHeight: 1200 }), null);
+});
+
+test('bubble follow-up: submitting a new question targets its round and other renders keep scroll', () => {
+  const bubble = readFileSync(join(root, 'helper', 'bubble.js'), 'utf8');
+  assert.ok(bubble.includes("pendingMainScroll = { mode: 'round', round: roundNumber };"));
+  assert.ok(bubble.includes('revealFollowUpRound(scrollIntent.round);'));
+  assert.ok(bubble.includes("pendingMainScroll = { mode: 'top' };"));
+  assert.ok(bubble.includes('BubbleLayout.scrollTopForReveal({'));
+  assert.ok(bubble.includes('mainEl.scrollTop = Math.min(prevMainScroll, max);'));
+  assert.ok(bubble.includes('.fu-round[data-round="'));
+});
+
 test('bubble window resize is synchronous and reveal waits for renderer readiness', () => {
   const preload = readFileSync(join(root, 'helper', 'preload.cjs'), 'utf8');
   assert.ok(preload.includes("resize: (height) => ipcRenderer.sendSync('app:resize', height)"));

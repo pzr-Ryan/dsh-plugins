@@ -331,6 +331,25 @@ button:disabled { cursor: default; }
 .source .s-url { margin-top: 1px; font: 600 10px/1.35 "Cascadia Mono", Consolas, monospace; color: #77746C; word-break: break-all; }
 .source .s-snippet { margin-top: 3px; font-size: 11px; line-height: 1.5; color: #4C4F54; word-break: break-word; }
 
+/* ------------------------------ 回答正文里的参考来源折叠 ------------------------------ */
+/* 复用 .sources-toggle 的折叠行样式；1 条及以上参考来源也默认折叠。 */
+.ref-sources {
+  margin-top: 6px; padding: 8px 10px 8px 8px;
+  background: var(--paper-bright); border: 1.5px solid var(--ink-line); border-radius: 10px;
+  color: var(--ink);
+}
+.ref-sources[hidden] { display: none; }
+.ref-sources .answer { margin-top: 0; font-size: 12px; line-height: 1.55; }
+.ref-sources .answer ol, .ref-sources .answer ul { margin: 0; padding-left: 20px; }
+.ref-sources .answer li { margin: 3px 0; }
+.ref-sources .answer p { margin: 0 0 4px; }
+.ref-sources .answer > :last-child { margin-bottom: 0; }
+.ref-sources .answer a { word-break: break-all; overflow-wrap: anywhere; }
+.reader-refs { margin-top: 22px; }
+.reader-refs .sources-toggle { margin-top: 0; padding: 9px 11px; font-size: 13px; }
+.reader-refs .ref-sources { margin-top: 6px; padding: 10px 12px 10px 10px; }
+.reader-refs .ref-sources .answer { font-size: 14px; line-height: 1.65; }
+
 /* ------------------------------ 费用 / 操作 ------------------------------ */
 .banner { margin-top: 8px; padding: 6px 9px; border: 1.5px solid var(--ink-line); border-radius: 9px; font-size: 11px; font-weight: 700; line-height: 1.5; display: flex; align-items: flex-start; gap: 6px; }
 .banner.warn { background: var(--coral-soft); color: #572018; }

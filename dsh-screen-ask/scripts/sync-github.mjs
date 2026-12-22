@@ -22,6 +22,7 @@ const FILES = [
   'design/preview/idle-ball-style.png',
   'design/preview/yawn-candidate-C2-sheet.png',
   'design/preview/formula-render-preview.png',
+  'design/preview/reference-sources-preview.png',
   'design/openrouter-idle/build-idle-frames.py',
   'design/openrouter-idle/raw/official-hug2.png',
 ];

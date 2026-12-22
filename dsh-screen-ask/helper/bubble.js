@@ -29,6 +29,9 @@
     isDisplayMathStart: () => false,
     latexToReadable: (value) => String(value == null ? '' : value),
   };
+  const ReferenceCollapse = window.ReferenceCollapse || {
+    splitReferences: () => null,
+  };
 
   const ENGINE_LABEL = { official: 'DeepSeek 官网', harness: 'DeepSeek Harness' };
   const ENGINE_SHORT = { official: 'DeepSeek 官网', harness: 'Harness' };
@@ -121,6 +124,7 @@
     followUpDraft: '',
     followUpExpanded: {},
     sourcesOpen: {},
+    refSourcesOpen: {},
     seq: 0
   };
   let lastConfigErrorShown = '';
@@ -479,9 +483,16 @@
     flush();
   }
 
-  function renderMarkdown(text, container) {
+  function renderMarkdown(text, container, options) {
     container.textContent = '';
-    const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+    const opts = options || {};
+    let sourceText = String(text || '');
+    let refSplit = null;
+    if (!opts.noReferences && ReferenceCollapse && typeof ReferenceCollapse.splitReferences === 'function') {
+      refSplit = ReferenceCollapse.splitReferences(sourceText);
+      if (refSplit) sourceText = refSplit.body;
+    }
+    const lines = sourceText.replace(/\r\n?/g, '\n').split('\n');
     let i = 0;
     const isBlockStart = (line) => /^\s*(```|#{1,4}\s|>\s?|[-*+]\s+|\d+[.)]\s+)/.test(line) || /^\s*(-{3,}|\*{3,})\s*$/.test(line) || Formula.isDisplayMathStart(line);
     while (i < lines.length) {
@@ -579,6 +590,7 @@
       }
       container.appendChild(para);
     }
+    if (refSplit) renderReferenceSources(container, refSplit, opts.refKey || 'main');
   }
 
   // ------------------------------ 浮窗 ------------------------------
@@ -917,6 +929,35 @@
     container.appendChild(list);
   }
 
+  // 回答正文里的「参考来源」折叠行：样式与交互复用 renderSources 的 .sources-toggle。
+  // 只要拆分出 1 条及以上参考来源就默认折叠；展开状态按主回答/追问 key 记忆。
+  function renderReferenceSources(container, split, key) {
+    if (!split || !split.referencesText) return;
+    const stateKey = String(key || 'main');
+    const expanded = Boolean(state.refSourcesOpen[stateKey]);
+    const toggle = button('', 'sources-toggle', null, expanded ? '收起参考来源' : '展开参考来源');
+    toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    toggle.appendChild(make('span', 'src-chev'));
+    toggle.appendChild(make('span', 'src-label', '参考来源（' + split.count + '）'));
+    const hint = make('span', 'src-hint', expanded ? '收起' : '展开');
+    toggle.appendChild(hint);
+    const list = make('div', 'ref-sources');
+    list.hidden = !expanded;
+    const body = make('div', 'answer ref-answer');
+    renderMarkdown(split.referencesText, body, { noReferences: true });
+    list.appendChild(body);
+    toggle.addEventListener('click', () => {
+      const next = !state.refSourcesOpen[stateKey];
+      state.refSourcesOpen[stateKey] = next;
+      list.hidden = !next;
+      toggle.setAttribute('aria-expanded', next ? 'true' : 'false');
+      toggle.title = next ? '收起参考来源' : '展开参考来源';
+      hint.textContent = next ? '收起' : '展开';
+    });
+    container.appendChild(toggle);
+    container.appendChild(list);
+  }
+
   function renderCost(result) {
     const cost = result.cost || {};
     const wrap = make('div', 'cost');
@@ -955,10 +996,11 @@
     return wrap;
   }
 
-  function renderAnswerInto(container, text, streaming, id) {
+  function renderAnswerInto(container, text, streaming, id, options) {
     const body = make('div', 'answer');
     body.id = id || 'answerBody';
-    renderMarkdown(text, body);
+    const opts = options || {};
+    renderMarkdown(text, body, { refKey: opts.refKey || 'main' });
     if (streaming) body.appendChild(make('span', 'stream-caret'));
     container.appendChild(body);
   }
@@ -1155,6 +1197,7 @@
     state.followUpDraft = '';
     state.followUpExpanded = {};
     Object.keys(state.sourcesOpen || {}).forEach((k) => { if (k.indexOf('fu:') === 0) delete state.sourcesOpen[k]; });
+    Object.keys(state.refSourcesOpen || {}).forEach((k) => { if (k.indexOf('fu:') === 0) delete state.refSourcesOpen[k]; });
     followUpComposing = false;
   }
   function followUpSourcesKey(round) {
@@ -1284,14 +1327,14 @@
       if (round.answer) {
         const body = make('div', 'answer fu-answer');
         body.id = 'followUpAnswerBody';
-        renderMarkdown(round.answer, body);
+        renderMarkdown(round.answer, body, { refKey: followUpSourcesKey(round) });
         body.appendChild(make('span', 'stream-caret'));
         card.appendChild(body);
       }
     } else if (round.status === 'done') {
       if (round.answer && round.answer.trim()) {
         const body = make('div', 'answer fu-answer');
-        renderMarkdown(round.answer, body);
+        renderMarkdown(round.answer, body, { refKey: followUpSourcesKey(round) });
         card.appendChild(body);
       } else {
         card.appendChild(make('div', 'empty-note', '模型没有返回文字答案，请查看下方来源或重试。'));
@@ -1315,7 +1358,7 @@
       if (round.answer && round.answer.trim()) {
         card.appendChild(make('div', 'fu-note', '已停止：以下为已生成的部分内容，不会带入下一轮追问上下文。'));
         const body = make('div', 'answer fu-answer');
-        renderMarkdown(round.answer, body);
+        renderMarkdown(round.answer, body, { refKey: followUpSourcesKey(round) });
         card.appendChild(body);
       } else {
         card.appendChild(make('div', 'fu-note', '已停止本次追问；本轮未完成，不会带入下一轮追问上下文。'));
@@ -1412,6 +1455,7 @@
     // 重试/确认/新追问：未完成的旧轮（错误/已停止/待确认）一律替换，不进入上下文。
     const round = { round: roundNumber, question: trimmed, status: 'searching', phase: 'searching', answer: '', sources: [], result: null, error: null };
     delete state.sourcesOpen[followUpSourcesKey(round)];
+    delete state.refSourcesOpen[followUpSourcesKey(round)];
     state.thread.rounds = doneRounds.concat([round]);
     state.seq += 1;
     const id = 'ask-' + Date.now().toString(36) + '-' + state.seq;
@@ -1460,6 +1504,7 @@
     if (state.active && state.active.followUp && state.active.followUp.round === round) return;
     state.thread.rounds = state.thread.rounds.filter((r) => r !== round);
     delete state.sourcesOpen[followUpSourcesKey(round)];
+    delete state.refSourcesOpen[followUpSourcesKey(round)];
     state.followUpDraft = round.question || '';
     state.error = null;
     state.needConfirm = null;
@@ -1685,6 +1730,7 @@
     cancelInFlight();
     resetThreadState();
     state.sourcesOpen = {};
+    state.refSourcesOpen = {};
     state.answer = '';
     state.answerText = '';
     state.askedOcrText = '';
@@ -1746,6 +1792,7 @@
     cancelInFlight();
     resetThreadState();
     state.sourcesOpen = {};
+    state.refSourcesOpen = {};
     const text = typeof opts.text === 'string' ? opts.text : state.ocrText;
     const trimmed = text.trim();
     const direction = state.direction === 'text' || state.direction === 'image' ? state.direction : 'auto';
@@ -1829,7 +1876,7 @@
       if (fuStatus) fuStatus.textContent = '正在组织答案…';
       const fuBody = document.getElementById('followUpAnswerBody');
       if (!fuBody) { render(); return; }
-      renderMarkdown(round.answer || '', fuBody);
+      renderMarkdown(round.answer || '', fuBody, { refKey: followUpSourcesKey(round) });
       if (!fuBody.querySelector('.stream-caret')) fuBody.appendChild(make('span', 'stream-caret'));
       resizeNow();
       return;
@@ -1838,7 +1885,7 @@
     const statusEl = mainEl.querySelector('.status-text');
     if (statusEl) statusEl.textContent = '正在组织答案…';
     if (!answerEl) { render(); return; }
-    renderMarkdown(state.answer, answerEl);
+    renderMarkdown(state.answer, answerEl, { refKey: 'main' });
     if (!answerEl.querySelector('.stream-caret')) answerEl.appendChild(make('span', 'stream-caret'));
     resizeNow();
   }
@@ -1848,6 +1895,12 @@
   function readerAnswerText() {
     if (state.result && typeof state.result.answer === 'string') return state.result.answer;
     return typeof state.answer === 'string' ? state.answer : '';
+  }
+  function splitReaderReferences() {
+    const answer = readerAnswerText();
+    if (!ReferenceCollapse || typeof ReferenceCollapse.splitReferences !== 'function') return { answer, body: answer, split: null };
+    const split = ReferenceCollapse.splitReferences(answer);
+    return split ? { answer, body: split.body, split } : { answer, body: answer, split: null };
   }
   function hasReaderContent() {
     if (state.active || state.result) return true;
@@ -1883,6 +1936,7 @@
     state.reader.preparedAnswer = null;
     state.reader.streaming = false;
     state.reader.fill = false;
+    if (state.refSourcesOpen) delete state.refSourcesOpen.reader;
   }
   function openReader() {
     if (state.reader.open) return;
@@ -1990,7 +2044,11 @@
     } catch (e) { revert(); }
   }
   function prepareReaderChunks(answer, visibleCount) {
-    const prepared = ReaderModel.prepareReaderContent(answer, { maxChars: READER_MAX_CHARS, initialChars: READER_INITIAL_CHARS });
+    const refSplit = ReferenceCollapse && typeof ReferenceCollapse.splitReferences === 'function'
+      ? ReferenceCollapse.splitReferences(answer)
+      : null;
+    const bodyText = refSplit ? refSplit.body : answer;
+    const prepared = ReaderModel.prepareReaderContent(bodyText, { maxChars: READER_MAX_CHARS, initialChars: READER_INITIAL_CHARS });
     state.reader.chunks = prepared.chunks;
     state.reader.toc = prepared.toc;
     state.reader.preparedAnswer = answer;
@@ -2020,7 +2078,7 @@
     const prevHeight = scroll.scrollHeight;
     const prevClient = scroll.clientHeight;
     const atBottom = prevHeight <= prevClient + 4 || (prevHeight - prevTop - prevClient) < 24;
-    const answer = readerAnswerText();
+    const { answer, body: bodyText, split: refSplit } = splitReaderReferences();
     readerTocEl.classList.add('hidden');
     readerTocEl.textContent = '';
     readerContentEl.textContent = '';
@@ -2036,10 +2094,17 @@
       live.appendChild(make('span', 'spinner'));
       live.appendChild(make('span', '', status));
       readerContentEl.appendChild(live);
-      const body = make('div', 'answer reader-answer');
-      renderMarkdown(answer, body);
-      body.appendChild(make('span', 'stream-caret'));
-      readerContentEl.appendChild(body);
+      if (bodyText) {
+        const body = make('div', 'answer reader-answer');
+        renderMarkdown(bodyText, body, { noReferences: true, refKey: 'reader' });
+        body.appendChild(make('span', 'stream-caret'));
+        readerContentEl.appendChild(body);
+      }
+      if (refSplit) {
+        const refs = make('div', 'reader-refs');
+        renderReferenceSources(refs, refSplit, 'reader');
+        readerContentEl.appendChild(refs);
+      }
     }
     if (atBottom) scroll.scrollTop = scroll.scrollHeight;
     else scroll.scrollTop = prevTop;
@@ -2094,7 +2159,7 @@
     const toc = state.reader.toc || [];
     for (let i = 0; i < visible; i++) {
       const chunkEl = make('div', 'answer reader-chunk');
-      renderMarkdown(chunks[i], chunkEl);
+      renderMarkdown(chunks[i], chunkEl, { noReferences: true, refKey: 'reader' });
       for (let t = 0; t < toc.length; t++) {
         if (toc[t].chunkIndex === i) {
           const heading = chunkEl.querySelector('h1, h2, h3, h4');
@@ -2109,6 +2174,14 @@
       const more = make('div', 'reader-more');
       more.appendChild(button('继续加载剩余内容（约 ' + remaining + ' 字）', 'btn reader-more-btn', () => loadMoreReaderChunks(), '加载尚未显示的分块'));
       readerContentEl.appendChild(more);
+    }
+    const refSplit = ReferenceCollapse && typeof ReferenceCollapse.splitReferences === 'function'
+      ? ReferenceCollapse.splitReferences(readerAnswerText())
+      : null;
+    if (refSplit) {
+      const refs = make('div', 'reader-refs');
+      renderReferenceSources(refs, refSplit, 'reader');
+      readerContentEl.appendChild(refs);
     }
     renderReaderToc();
     const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
@@ -2599,6 +2672,7 @@
       state.answer = '';
       state.sources = [];
       state.sourcesOpen = {};
+      state.refSourcesOpen = {};
       state.result = null;
       state.error = null;
       state.needConfirm = null;

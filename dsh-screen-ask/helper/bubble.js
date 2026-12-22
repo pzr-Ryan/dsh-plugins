@@ -23,6 +23,12 @@
   const readerContentEl = $('readerContent');
   const ReaderModel = window.ReaderModel;
   const BubbleLayout = window.BubbleLayout;
+  const Formula = window.Formula || {
+    findInlineMath: () => null,
+    extractDisplayBlock: () => null,
+    isDisplayMathStart: () => false,
+    latexToReadable: (value) => String(value == null ? '' : value),
+  };
 
   const ENGINE_LABEL = { official: 'DeepSeek 官网', harness: 'DeepSeek Harness' };
   const ENGINE_SHORT = { official: 'DeepSeek 官网', harness: 'Harness' };
@@ -367,12 +373,59 @@
   }
 
   // ------------------------------ Markdown 安全渲染 ------------------------------
+  // 公式交给本地离线 KaTeX 排版；解析失败时回退到可读的 Unicode/纯文本，不显示裸 TeX 分隔符。
+  const MATH_CACHE_LIMIT = 300;
+  const mathCache = new Map();
+  function mathRenderFor(display, tex) {
+    const key = (display ? 'D' : 'I') + '\u0000' + tex;
+    if (mathCache.has(key)) return mathCache.get(key);
+    let value = { ok: false };
+    if (window.katex && typeof window.katex.renderToString === 'function') {
+      try {
+        value = {
+          ok: true,
+          html: window.katex.renderToString(tex, {
+            displayMode: !!display,
+            throwOnError: true,
+            strict: 'ignore',
+            trust: false,
+            output: 'html',
+          }),
+        };
+      } catch (err) { value = { ok: false }; }
+    }
+    if (mathCache.size >= MATH_CACHE_LIMIT) mathCache.delete(mathCache.keys().next().value);
+    mathCache.set(key, value);
+    return value;
+  }
+  function appendMath(parent, display, tex) {
+    const clean = String(tex == null ? '' : tex).trim();
+    if (!clean) return;
+    const rendered = mathRenderFor(!!display, clean);
+    const el = document.createElement(display ? 'div' : 'span');
+    el.className = display ? 'math-block' : 'math-inline';
+    if (rendered.ok) {
+      el.innerHTML = rendered.html;
+      el.setAttribute('role', 'img');
+      el.setAttribute('aria-label', Formula.latexToReadable(clean));
+    } else {
+      el.classList.add('math-fallback');
+      el.textContent = Formula.latexToReadable(clean) || clean;
+    }
+    parent.appendChild(el);
+  }
+
   function appendInline(parent, text) {
     let i = 0;
     let buf = '';
     const flush = () => { if (buf) { parent.appendChild(document.createTextNode(buf)); buf = ''; } };
     while (i < text.length) {
       const ch = text[i];
+      if (ch === '\\' && text[i + 1] === '$') { buf += '$'; i += 2; continue; }
+      if (ch === '$' || (ch === '\\' && (text[i + 1] === '(' || text[i + 1] === '['))) {
+        const math = Formula.findInlineMath(text, i);
+        if (math) { flush(); appendMath(parent, false, math.tex); i = math.end; continue; }
+      }
       if (ch === '`') {
         const end = text.indexOf('`', i + 1);
         if (end > i + 1) {
@@ -428,7 +481,7 @@
     container.textContent = '';
     const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
     let i = 0;
-    const isBlockStart = (line) => /^\s*(```|#{1,4}\s|>\s?|[-*+]\s+|\d+[.)]\s+)/.test(line) || /^\s*(-{3,}|\*{3,})\s*$/.test(line);
+    const isBlockStart = (line) => /^\s*(```|#{1,4}\s|>\s?|[-*+]\s+|\d+[.)]\s+)/.test(line) || /^\s*(-{3,}|\*{3,})\s*$/.test(line) || Formula.isDisplayMathStart(line);
     while (i < lines.length) {
       const line = lines[i];
       if (line.trim() === '') { i++; continue; }
@@ -442,6 +495,17 @@
         code.textContent = codeLines.join('\n');
         pre.appendChild(code);
         container.appendChild(pre);
+        continue;
+      }
+      const mathBlock = Formula.extractDisplayBlock(lines, i);
+      if (mathBlock) {
+        appendMath(container, true, mathBlock.tex);
+        i = mathBlock.nextIndex;
+        if (String(mathBlock.tail || '').trim() !== '') {
+          const tail = document.createElement('p');
+          appendInline(tail, mathBlock.tail);
+          container.appendChild(tail);
+        }
         continue;
       }
       if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) {

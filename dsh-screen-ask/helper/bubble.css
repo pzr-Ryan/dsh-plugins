@@ -288,6 +288,25 @@ button:disabled { cursor: default; }
 .stream-caret { display: inline-block; width: 6px; height: 13px; margin-left: 2px; vertical-align: -2px; background: var(--moss); animation: blink 0.9s steps(2, start) infinite; border-radius: 1px; }
 @keyframes blink { 50% { opacity: 0; } }
 
+/* ------------------------------ 公式 ------------------------------ */
+.math-inline { display: inline; }
+.answer .katex { font-size: 1.04em; }
+.math-block {
+  margin: 9px 0 10px; padding: 10px 9px; background: var(--paper-bright);
+  border: 1.5px solid rgba(10, 11, 12, 0.16); border-left: 3px solid var(--moss);
+  border-radius: 9px; overflow-x: auto; overflow-y: hidden;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8); scrollbar-width: thin;
+  scrollbar-color: rgba(10, 11, 12, 0.3) transparent;
+}
+.math-block::-webkit-scrollbar { height: 6px; }
+.math-block::-webkit-scrollbar-thumb { background: rgba(10, 11, 12, 0.28); border-radius: 10px; }
+.math-block .katex-display { margin: 0; }
+.math-block .katex-display > .katex { white-space: nowrap; }
+.math-block .katex { font-size: 1.12em; }
+.math-inline .katex { white-space: normal; }
+.math-fallback { color: var(--ink); font-size: 12.5px; line-height: 1.6; }
+.math-fallback.math-block { font-style: italic; }
+
 /* ------------------------------ 来源 ------------------------------ */
 .sources-toggle {
   width: 100%; margin-top: 9px; padding: 7px 9px;

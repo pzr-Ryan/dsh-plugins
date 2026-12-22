@@ -21,6 +21,7 @@ const FILES = [
   'README.md', '.gitignore', 'package.json', 'cordis.patch.yml',
   'design/preview/idle-ball-style.png',
   'design/preview/yawn-candidate-C2-sheet.png',
+  'design/preview/formula-render-preview.png',
   'design/openrouter-idle/build-idle-frames.py',
   'design/openrouter-idle/raw/official-hug2.png',
 ];

@@ -331,18 +331,21 @@ export function estimateTokens(text) {
   return Math.ceil((cjk + other / 4) * 1.15) + 32;
 }
 
-export const OFFICIAL_INSTRUCTIONS = '请使用联网搜索查阅相关资料，然后用简洁、准确的中文回答下面从屏幕识别出的问题或文字。若文字不是完整问题，请推断用户想查询的内容并解答；给出关键结论与依据，并注明参考来源。';
+/** 公式与可读性规范：所有回答渠道共用；渲染层会把公式排版成数学式。 */
+export const FORMULA_STYLE_INSTRUCTIONS = '如果回答涉及公式，请使用 LaTeX 数学写法：行内公式用 $...$，独立公式用 $$...$$ 并单独成行；公式后紧接用通俗中文说明符号含义、单位和结论，不要只堆砌公式或输出未经排版的机器代码。';
+
+export const OFFICIAL_INSTRUCTIONS = '请使用联网搜索查阅相关资料，然后用简洁、准确的中文回答下面从屏幕识别出的问题或文字。若文字不是完整问题，请推断用户想查询的内容并解答；给出关键结论与依据，并注明参考来源。 ' + FORMULA_STYLE_INSTRUCTIONS;
 
 /** 每张图片在预检中预留的输入 token（官方文档：按分辨率下采样，单图最多约 1024 token）。 */
 export const IMAGE_INPUT_TOKENS = 1024;
 /** Harness 图像分析先让视觉模型输出搜索查询与描述时的输出 token 上限。 */
 export const IMAGE_QUERY_MAX_TOKENS = 320;
 
-export const OFFICIAL_IMAGE_INSTRUCTIONS = '请先查看并理解这张屏幕截图的内容（界面、物体、人物、场景、图表或文字等），再使用联网搜索查阅相关资料，然后用简洁、准确的中文回答或分析。若截图里有明确的问题或需要识别的对象，请直接解答；给出关键结论与依据，并注明参考来源。';
+export const OFFICIAL_IMAGE_INSTRUCTIONS = '请先查看并理解这张屏幕截图的内容（界面、物体、人物、场景、图表或文字等），再使用联网搜索查阅相关资料，然后用简洁、准确的中文回答或分析。若截图里有明确的问题或需要识别的对象，请直接解答；给出关键结论与依据，并注明参考来源。 ' + FORMULA_STYLE_INSTRUCTIONS;
 
 /** Harness / OpenAI 兼容自定义渠道图像分析最终回答的提示词：图片已由视觉模型概括为描述，不再重复传图。 */
 /** 短词提问（文字路径）的补充指令：宽泛语境搜索 + 首次不足时用剩余次数换同义/上位/相关词重试 + 无来源时知识兜底。 */
-export const OFFICIAL_SHORT_WORD_INSTRUCTIONS = '用户只输入了很短或含义不明确的文字/编号。请按最常见、最通用的含义理解，并用宽泛语境进行联网搜索（补充“是什么/什么意思/含义/用途/怎么做/怎么用/相关介绍”等语境词），不要只对原短词做引号精确匹配；若首次搜索结果不足，请用剩余的搜索次数改换同义词、上位词或相关词重试；若仍找不到联网来源，请基于已有知识给出非空回答，并明确注明“未找到联网来源”。回答中请说明可能存在的歧义与不确定性，不要编造来源。';
+export const OFFICIAL_SHORT_WORD_INSTRUCTIONS = '用户只输入了很短或含义不明确的文字/编号。请按最常见、最通用的含义理解，并用宽泛语境进行联网搜索（补充“是什么/什么意思/含义/用途/怎么做/怎么用/相关介绍”等语境词），不要只对原短词做引号精确匹配；若首次搜索结果不足，请用剩余的搜索次数改换同义词、上位词或相关词重试；若仍找不到联网来源，请基于已有知识给出非空回答，并明确注明“未找到联网来源”。回答中请说明可能存在的歧义与不确定性，不要编造来源。 ' + FORMULA_STYLE_INSTRUCTIONS;
 
 /** Harness/自定义渠道短词无来源时的补充说明：知识兜底、说明歧义与不确定性、不伪造引用。 */
 export const HARNESS_NO_SOURCE_NOTE = '本次联网搜索未检索到可用来源。请基于已有知识给出非空回答，明确注明“未找到联网来源”，说明可能的歧义与不确定性，不要编造引用或来源编号。';
@@ -371,9 +374,9 @@ export function officialUserPrompt(text) { return text; }
 
 export function harnessSystemPrompt(options = {}) {
   if (options && options.noSources) {
-    return '你是识屏搜索助手。用户通过截取屏幕文字提问。本次联网搜索没有检索到可用来源，请基于已有知识给出非空回答，明确注明“未找到联网来源”，说明可能的歧义与不确定性，不要编造引用或来源编号。';
+    return '你是识屏搜索助手。用户通过截取屏幕文字提问。本次联网搜索没有检索到可用来源，请基于已有知识给出非空回答，明确注明“未找到联网来源”，说明可能的歧义与不确定性，不要编造引用或来源编号。 ' + FORMULA_STYLE_INSTRUCTIONS;
   }
-  return '你是识屏搜索助手。用户通过截取屏幕文字提问，系统已完成一次联网搜索并附上来源摘要。请结合来源与已有知识，用简洁、准确的中文解答问题，关键结论尽量标注来源编号；来源不足时请明确说明。不要编造引用。';
+  return '你是识屏搜索助手。用户通过截取屏幕文字提问，系统已完成一次联网搜索并附上来源摘要。请结合来源与已有知识，用简洁、准确的中文解答问题，关键结论尽量标注来源编号；来源不足时请明确说明。不要编造引用。 ' + FORMULA_STYLE_INSTRUCTIONS;
 }
 
 export function harnessUserPrompt(text, query, sources, cfg, options = {}) {
@@ -414,7 +417,7 @@ export const FOLLOW_UP_HEADINGS = Object.freeze({
 });
 
 /** 追问上下文固定导语：强调沿用首轮渠道重新联网搜索、保留引用编号、不编造引用。 */
-export const FOLLOW_UP_INTRO = '这是一次结果内继续追问。请结合首轮问答、历史追问与来源，重新联网搜索并回答当前追问；引用来源时保留编号，不要编造引用。';
+export const FOLLOW_UP_INTRO = '这是一次结果内继续追问。请结合首轮问答、历史追问与来源，重新联网搜索并回答当前追问；引用来源时保留编号，不要编造引用。 ' + FORMULA_STYLE_INSTRUCTIONS;
 
 /** 追问轮数的硬上限（与配置 maxFollowUpRounds 的校验上限一致）。 */
 export const FOLLOW_UP_MAX_ROUNDS = 20;

@@ -87,17 +87,52 @@
     return openChar;
   }
 
+  /** 行首的展示公式起始（$$、\[、\( 或 \begin{env}）；用于避免大屏分块切断公式。 */
+  function mathBlockInfo(line) {
+    const trimmed = String(line || '').replace(/^\s+/, '');
+    if (trimmed.startsWith('$$')) return { kind: '$$', text: trimmed.slice(2) };
+    if (trimmed.startsWith('\\[')) return { kind: '\\[', text: trimmed.slice(2) };
+    if (trimmed.startsWith('\\(')) return { kind: '\\(', text: trimmed.slice(2) };
+    const m = /^\\begin\{([A-Za-z*]+)\}/.exec(trimmed);
+    if (m) return { kind: 'env:' + m[1], text: trimmed.slice(m[0].length) };
+    return null;
+  }
+  function isMathStartLine(line) { return mathBlockInfo(line) !== null; }
+  function mathCloseToken(kind) {
+    if (kind === '$$') return '$$';
+    if (kind === '\\[') return '\\]';
+    if (kind === '\\(') return '\\)';
+    if (kind.indexOf('env:') === 0) return '\\end{' + kind.slice(4) + '}';
+    return '';
+  }
+  /** 更新展示公式块状态：返回未闭合的块标记（如 $$、\[、env:aligned），关闭时返回 ''。 */
+  function updateMathBlock(line, state) {
+    const text = String(line || '');
+    if (state) {
+      const close = mathCloseToken(state);
+      return close && text.includes(close) ? '' : state;
+    }
+    const info = mathBlockInfo(text);
+    if (!info) return '';
+    const close = mathCloseToken(info.kind);
+    return close && info.text.includes(close) ? '' : info.kind;
+  }
+
   function splitSections(markdown) {
     const lines = markdown.split('\n');
     const sections = [];
     let fence = '';
+    let math = '';
     let current = { start: 0, title: null, level: 0 };
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const wasInFence = fence !== '';
       const nextFence = updateFence(line, fence);
-      if (wasInFence || nextFence !== '') { fence = nextFence; continue; }
+      const wasInMath = math !== '';
+      const nextMath = updateMathBlock(line, math);
       fence = nextFence;
+      math = nextMath;
+      if (wasInFence || nextFence !== '' || wasInMath || nextMath !== '') continue;
       const h = headingMatch(line);
       if (!h) continue;
       if (i > current.start || current.title !== null) sections.push({ start: current.start, end: i, title: current.title, level: current.level });
@@ -120,6 +155,7 @@
     const raw = text.match(/[^\n]*\n|[^\n]+$/g) || [text];
     const units = [];
     let fence = '';
+    let math = '';
     for (const rawLine of raw) {
       const hasNewline = rawLine.endsWith('\n');
       const line = hasNewline ? rawLine.slice(0, -1) : rawLine;
@@ -127,9 +163,12 @@
       const nextFence = updateFence(line, fence);
       const isFenceLine = /^\s*(`{3,}|~{3,})/.test(line);
       const inFenceRegion = wasInFence || nextFence !== '' || isFenceLine;
-      if (inFenceRegion) {
+      const wasInMath = math !== '';
+      const nextMath = updateMathBlock(line, math);
+      const inMathRegion = wasInMath || nextMath !== '' || isMathStartLine(line);
+      if (inFenceRegion || inMathRegion) {
         // 围栏行与围栏内代码整行保留，避免在代码块中间切开。
-        units.push({ text: rawLine, fenceAfter: nextFence !== '' });
+        units.push({ text: rawLine, fenceAfter: nextFence !== '' || nextMath !== '' });
       } else {
         const content = hasNewline ? rawLine.slice(0, -1) : rawLine;
         const cps = Array.from(content);
@@ -144,6 +183,7 @@
         }
       }
       fence = nextFence;
+      math = nextMath;
     }
     const pieces = [];
     let start = 0;
